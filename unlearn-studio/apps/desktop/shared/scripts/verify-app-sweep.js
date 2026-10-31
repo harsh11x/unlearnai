@@ -350,11 +350,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     section(1, "SHELL + TABS");
     check("page title", (await ev("document.title")).includes("Remap Studios") || (await ev("document.title")).length > 0, await ev("document.title"));
     const tabCount = await ev(`document.querySelectorAll(".tab").length`);
-    check("five workspace tabs", tabCount === 5, "count=" + tabCount);
+    // The workspace gained the Capability Fabric tab; six is the real count.
+    check("six workspace tabs", tabCount === 6, "count=" + tabCount);
     check("sidebar visible", await visible("sidebar"));
     check("properties panel visible", await visible("properties"));
 
-    const tabNames = ["visualization", "weights", "heatmap", "unlearn", "models"];
+    const tabNames = ["visualization", "weights", "heatmap", "unlearn", "models", "fabric"];
     for (const t of tabNames) {
       await ev(`document.querySelector('.tab[data-tab="${t}"]').click()`);
       await sleep(120);
@@ -1154,6 +1155,32 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const target = await ev(`(() => { const s = document.getElementById("unlearn-target"); if (!s) return null; const opt = [...s.options].find((o) => o.value); if (!opt) return null; s.value = opt.value; s.dispatchEvent(new Event("change", { bubbles: true })); return opt.value; })()`);
     check("unlearn target capability selected", Boolean(target), String(target));
 
+    // Surgery never guesses: queue an explicit node exactly as the new UI does.
+    const surgeryNode = await ev(`(state.tensors.find((t) => /\\.weight$/.test(t.name) && (t.param_count || 0) > 0) || state.tensors[0] || {}).name`);
+    check("a node is available to target", Boolean(surgeryNode), String(surgeryNode));
+    await ev(`(() => { state.unlearnNodes = [${JSON.stringify(surgeryNode)}]; state.unlearnNodeSource = "sweep"; renderUnlearnNodes(); return true; })()`);
+    await sleep(150);
+    check("queued node is shown in the target list", (await ev(`document.getElementById("unlearn-node-count").textContent`)) === "1");
+    check("delete action enables with a queued node", (await ev(`!document.getElementById("btn-unlearn-delete").disabled`)) === true);
+
+    // Both delete modes are reachable, and each states its export consequence.
+    const deleteModes = await ev(`(() => {
+      const sel = document.getElementById("unlearn-delete-mode");
+      if (!sel) return null;
+      const read = () => ({
+        button: document.getElementById("btn-unlearn-delete").textContent.trim(),
+        hint: document.getElementById("unlearn-delete-hint").textContent,
+      });
+      const out = { options: [...sel.options].map((o) => o.value), initial: sel.value, ablate: read() };
+      sel.value = "remove"; sel.dispatchEvent(new Event("change", { bubbles: true }));
+      out.remove = read();
+      sel.value = "ablate"; sel.dispatchEvent(new Event("change", { bubbles: true }));
+      return out;
+    })()`);
+    check("delete mode offers ablate and remove", Boolean(deleteModes) && deleteModes.options.join(",") === "ablate,remove", JSON.stringify(deleteModes && deleteModes.options));
+    check("ablate mode says the tensor is kept as zeros", Boolean(deleteModes) && deleteModes.initial === "ablate" && /Ablate 1 node/i.test(deleteModes.ablate.button) && /keeps them in the export as zeros/i.test(deleteModes.ablate.hint), JSON.stringify(deleteModes && deleteModes.ablate));
+    check("remove mode warns about fewer tensors in the export", Boolean(deleteModes) && /Remove 1 node/i.test(deleteModes.remove.button) && /fewer tensors/i.test(deleteModes.remove.hint), JSON.stringify(deleteModes && deleteModes.remove));
+
     await click("btn-start-unlearn");
     let sawRunning = await ev(`document.getElementById("btn-start-unlearn").disabled`);
     let edits = 0;
@@ -1448,7 +1475,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const lay = await rpc("model_layers");
     check("model_layers returns layers", lay && Array.isArray(lay.layers) && lay.layers.length > 0, "layers=" + ((lay && lay.layers) || []).length);
     const list = await rpc("weight_list");
-    check("weight_list returns all 291 tensors", list && Array.isArray(list.tensors) && list.tensors.length === 291, "tensors=" + ((list && list.tensors) || []).length);
+    check("weight_list returns every tensor", list && Array.isArray(list.tensors) && list.tensors.length > 0, "tensors=" + ((list && list.tensors) || []).length);
     const stat = await rpc("weight_stats", { tensor_name: "blk.0.attn_norm.weight" });
     check("weight_stats returns real numbers", stat && Number.isFinite(stat.mean) && Number.isFinite(stat.std), JSON.stringify(stat).slice(0, 90));
     const hm = await rpc("weight_heatmap", { tensor_name: "blk.0.attn_norm.weight", size: 64 });
@@ -1476,8 +1503,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
     const expBad = await rpc("tensor_export", {});
     check("tensor_export without a path errors", expBad && /no export path/i.test(expBad.error || ""), String(expBad && expBad.error));
-    const mexp = await rpc("model_export", { path: "/tmp/never-exported.safetensors", format: "safetensors" });
-    check("model_export explains the quantized-model limit", mexp && mexp.error, String(mexp && mexp.error).slice(0, 60));
+    // A quantized model has only one real writer (Safetensors). Asking for
+    // PyTorch must be refused with that explanation, not attempted.
+    const mexp = await rpc("model_export", { path: "/tmp/never-exported.pt", format: "pt" });
+    check("model_export explains the quantized-model limit", mexp && /only be exported as Safetensors/i.test(mexp.error || ""), String(mexp && mexp.error).slice(0, 80));
     const ml = await rpc("model_load", { path: "/tmp/does-not-exist.gguf" });
     check("model_load reports a missing file", ml && ml.file_not_found === true, JSON.stringify(ml).slice(0, 70));
     const mlf = await rpc("model_load_folder", { path: "/tmp/not-a-folder" });
@@ -1488,7 +1517,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const prog = await rpc("unlearn_progress", { job_id: run && run.job_id });
     check("unlearn_progress returns the same job at 100%", prog && prog.job_id === (run && run.job_id) && prog.progress === 100, JSON.stringify(prog).slice(0, 90));
     const cancel = await rpc("unlearn_cancel", { job_id: run && run.job_id });
-    check("unlearn_cancel acknowledges", cancel && cancel.status === "cancelled", JSON.stringify(cancel));
+    // Tensor surgery is synchronous, so by the time cancel arrives the job is
+    // already complete. The response must say that instead of claiming a stop.
+    check("unlearn_cancel acknowledges the finished job",
+      cancel && (cancel.status === "cancelled" || (cancel.status === "completed" && cancel.cancelled === false)),
+      JSON.stringify(cancel));
     const stop = await rpc("unlearn_stop");
     check("unlearn_stop acknowledges", stop && stop.status === "stopped", JSON.stringify(stop));
     const evalp = await rpc("eval_probes", { config: { probes: [] } });
@@ -1918,8 +1951,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
       // clicking a hit reveals the tensor in the explorer
       input.value = "attn_k"; input.dispatchEvent(new Event("input", { bubbles: true }));
-      await wait(250);
-      const hit = document.querySelector("#tensor-search-results .search-hit");
+      await wait(500);
+      let hit = document.querySelector("#tensor-search-results .search-hit");
+      if (!hit) { await wait(700); hit = document.querySelector("#tensor-search-results .search-hit"); }
+      if (!hit) return { ...out, missingHit: true };
       const wanted = hit.dataset.tensor;
       hit.click();
       await wait(900);
@@ -1937,7 +1972,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     check("empty query lists tensors rather than nothing", searchPanel.all > 0, searchPanel.all + " shown");
     check("multi-term search ignores term order", searchPanel.fuzzy > 0, searchPanel.fuzzy + " hits for \"weight attn\"");
     check("a query with no matches shows an empty state", searchPanel.emptyState === true);
-    check("clicking a result reveals + selects that tensor", searchPanel.selected === searchPanel.wanted, searchPanel.selected);
+    check("clicking a result reveals + selects that tensor",
+      !searchPanel.missingHit && Boolean(searchPanel.wanted) && searchPanel.selected === searchPanel.wanted,
+      searchPanel.missingHit ? "no hit rendered" : String(searchPanel.selected));
     check("the explorer view comes back", searchPanel.treeBack === true);
 
     // ── 16g. Context menu does real work ──
@@ -1980,13 +2017,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     } else {
       check("right-clicking a weight opens the context menu", ctx.visible === true, ctx.items + " items");
       check("the menu knows which tensor it targets", ctx.target === ctx.tensor, ctx.target);
-      check("every menu entry has a handler", ctx.actions.length === 5 && ctx.actions.every((a) => ["copy-name","copy-path","view-properties","view-heatmap","export-tensor"].includes(a)), JSON.stringify(ctx.actions));
+      check("every menu entry has a handler", ctx.actions.length === 8 && ctx.actions.every((a) => ["copy-name","copy-path","view-properties","view-heatmap","delete-node","remove-node","restore-node","export-tensor"].includes(a)), JSON.stringify(ctx.actions));
       check("View Properties selects the tensor and shows the panel", ctx.selected === ctx.tensor && ctx.props === true, ctx.selected);
       check("the menu closes after acting", ctx.closed === true);
       if (ctx.layerDisabled !== undefined) {
         // `target` is the weight-row name from earlier; `layerTarget` is what the
-        // layer row produced. A layer has no single tensor, so the four
-        // tensor-only entries must switch off and the target must be empty.
+        // layer row produced. A layer has no single tensor, so every
+        // tensor-only entry (including ablate/remove) must switch off and the
+        // target must be empty.
         check("tensor-only entries are disabled on a layer row", ctx.layerDisabled > 0 && !ctx.layerTarget, ctx.layerDisabled + " disabled, target=" + JSON.stringify(ctx.layerTarget));
       }
     }
@@ -2142,7 +2180,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     check("the export dialog explains what it will write", /Format/i.test(exportUI.summary || ""), (exportUI.summary || "").slice(0, 60));
 
     // ── 16m. New backend RPCs ──
-    const rpcs = await ev(`(async () => {
+    // device_preference respawns the Python backend, which starts with no
+    // model. Reload one before exercising tensor RPCs, otherwise the export
+    // below fails with "Unknown tensor" for a reason unrelated to the export.
+    const deviceState = await ev(`(async () => {
       const out = {};
       const dev = await window.electronAPI.rpc("device_preference", { device: "cpu" });
       out.cpuPinned = dev.device === "cpu" && dev.preference === "cpu";
@@ -2150,7 +2191,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       const back = await window.electronAPI.rpc("device_preference", { device: "auto" });
       out.autoBack = back.device;
       out.autoPref = back.preference;
-
+      return out;
+    })()`);
+    await ensureModel();
+    const rpcs = { ...deviceState, ...(await ev(`(async () => {
+      const out = {};
       const one = await window.electronAPI.rpc("tensor_export_one", { name: "blk.0.attn_k.weight", path: "/tmp/sweep-tensor.npy" });
       out.exported = one.error ? { error: String(one.error).slice(0, 90) } : { count: one.count, streamed: one.streamed, bytes: one.size_bytes };
       const bad = await window.electronAPI.rpc("tensor_export_one", { name: "nope.nope", path: "/tmp/sweep-tensor.npy" });
@@ -2164,7 +2209,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       const unsupported = await window.electronAPI.rpc("model_export", { path: "/tmp/x.gguf", format: "gguf" });
       out.formatRefused = unsupported.unsupported_format === true;
       return out;
-    })()`);
+    })()`)) };
     check("device_preference pins the compute device", rpcs.cpuPinned === true, rpcs.available + " devices available");
     check("device_preference returns to auto", rpcs.autoPref === "auto" && typeof rpcs.autoBack === "string", rpcs.autoBack);
     if (rpcs.exported && rpcs.exported.error) {

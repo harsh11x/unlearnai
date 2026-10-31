@@ -11,10 +11,37 @@ const path = require("path");
 const fs = require("fs");
 
 module.exports = function (app, env) {
-  const SERVER_URL = env.SERVER_URL || "http://localhost:3001";
+  const SERVER_URL = (env.SERVER_URL || "http://localhost:3001").replace(/\/$/, "");
   const UPLOAD_TOKEN = env.UPLOAD_TOKEN || "remap-builds-secret-2024";
 
   const OSAPPS_DIR = path.join(__dirname, "osapps");
+
+  // Only installers are builds. Without this, README.md and .gitignore were
+  // listed as "latest" and the download page offered 683-byte "apps".
+  const ARTIFACT_RE = /\.(dmg|pkg|exe|msi|appimage|deb|rpm|zip)$/i;
+
+  function listBuilds(platform) {
+    const dir = path.join(OSAPPS_DIR, platform);
+    if (!fs.existsSync(dir)) return [];
+    return fs
+      .readdirSync(dir)
+      .filter((f) => !f.startsWith(".") && ARTIFACT_RE.test(f))
+      .map((f) => {
+        const filePath = path.join(dir, f);
+        const stat = fs.statSync(filePath);
+        const arch = f.includes("arm64") || f.includes("aarch64") ? "arm64" : "x64";
+        return {
+          filename: f,
+          arch,
+          size: stat.size,
+          sizeFormatted: formatBytes(stat.size),
+          downloadUrl: `${SERVER_URL}/osapps/${platform}/${encodeURIComponent(f)}`,
+          path: `/osapps/${platform}/${encodeURIComponent(f)}`,
+          uploadedAt: stat.mtime.toISOString(),
+        };
+      })
+      .sort((a, b) => new Date(b.uploadedAt) - new Date(a.uploadedAt));
+  }
 
   // Ensure folder structure exists
   ["mac", "windows", "linux"].forEach((os) => {
@@ -44,41 +71,17 @@ module.exports = function (app, env) {
   // ══════════════════════════════════════
 
   app.get("/api/downloads", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
     try {
-      const platforms = ["mac", "windows", "linux"];
       const result = {};
-
-      for (const os of platforms) {
-        const dir = path.join(OSAPPS_DIR, os);
-        if (!fs.existsSync(dir)) {
-          result[os] = { available: false, builds: [] };
-          continue;
-        }
-
-        const files = fs.readdirSync(dir).filter((f) => !f.startsWith(".") && !f.endsWith(".json"));
-        const builds = files
-          .map((f) => {
-            const filePath = path.join(dir, f);
-            const stat = fs.statSync(filePath);
-            const arch = f.includes("arm64") || f.includes("aarch64") ? "arm64" : "x64";
-            return {
-              filename: f,
-              arch,
-              size: stat.size,
-              sizeFormatted: formatBytes(stat.size),
-              downloadUrl: `${SERVER_URL}/osapps/${os}/${encodeURIComponent(f)}`,
-              uploadedAt: stat.mtime.toISOString(),
-            };
-          })
-          .sort((a, b) => new Date(b.uploadedAt) - new Date(a.uploadedAt));
-
+      for (const os of ["mac", "windows", "linux"]) {
+        const builds = listBuilds(os);
         result[os] = {
           available: builds.length > 0,
           latest: builds[0] || null,
           builds,
         };
       }
-
       res.json(result);
     } catch (e) {
       console.error("Downloads API error:", e.message);
@@ -96,29 +99,9 @@ module.exports = function (app, env) {
       return res.status(400).json({ error: "Invalid platform. Use: mac, windows, linux" });
     }
 
+    res.setHeader("Cache-Control", "no-store");
     try {
-      const dir = path.join(OSAPPS_DIR, platform);
-      if (!fs.existsSync(dir)) {
-        return res.json({ available: false, builds: [] });
-      }
-
-      const files = fs.readdirSync(dir).filter((f) => !f.startsWith(".") && !f.endsWith(".json"));
-      const builds = files
-        .map((f) => {
-          const filePath = path.join(dir, f);
-          const stat = fs.statSync(filePath);
-          const arch = f.includes("arm64") || f.includes("aarch64") ? "arm64" : "x64";
-          return {
-            filename: f,
-            arch,
-            size: stat.size,
-            sizeFormatted: formatBytes(stat.size),
-            downloadUrl: `${SERVER_URL}/osapps/${platform}/${encodeURIComponent(f)}`,
-            uploadedAt: stat.mtime.toISOString(),
-          };
-        })
-        .sort((a, b) => new Date(b.uploadedAt) - new Date(a.uploadedAt));
-
+      const builds = listBuilds(platform);
       res.json({
         available: builds.length > 0,
         latest: builds[0] || null,

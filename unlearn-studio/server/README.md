@@ -77,12 +77,35 @@ Uploads go via **scp** (not git) because GitHub rejects files > 100 MB.
 | `/api/user/profile` | GET | Yes | User profile |
 | `/api/update/check` | GET | No | Check for app updates |
 | `/api/update/publish` | POST | No | Publish new version |
-| `/api/builds` | GET | No | List available builds |
+| `/api/downloads` | GET | No | List installers grouped by platform |
+| `/api/downloads/:platform` | GET | No | List one platform's installers |
 | `/api/builds/upload` | POST | Token | Upload a build |
-| `/download` | GET | No | Download page (OS detection) |
-| `/builds/:file` | GET | No | Direct build download |
+| `/api/builds/:platform/:filename` | DELETE | Token | Remove a build |
+| `/download` | GET | No | Download page (queries the API) |
+| `/osapps/:platform/:file` | GET | No | Direct installer download |
 | `/api/sync/settings` | GET/POST | Yes | Cross-device settings sync |
 | `/api/sync/unlearn-history` | GET/POST | Yes | Cross-device history sync |
+
+## Website Downloads Page
+
+`apps/web/src/app/downloads/page.tsx` fetches this server's `GET /api/downloads`
+at request time and renders a card only when a real installer exists. Point it at
+the public server with an environment variable on the website host:
+
+```bash
+DOWNLOAD_API_URL=https://your-release-host.example.com
+# or NEXT_PUBLIC_DOWNLOAD_API_URL (same value, also exposed to the client)
+```
+
+If neither is set it defaults to `http://13.204.245.212:3001`. The page also
+filters non-installer files itself, so it stays correct even against an older
+server that still lists `README.md`.
+
+> **Serve the release server over HTTPS in production.** A page served from
+> `https://` can have its download blocked as insecure mixed content when the
+> installer URL is `http://` (and auth tokens must never travel in plaintext).
+> Set `SERVER_URL` to the public HTTPS origin and put a TLS proxy in front of
+> this service before launch.
 
 ## Upload a Build
 

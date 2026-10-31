@@ -1,5 +1,8 @@
 # Development Guide
 
+> For the complete project guide — every surface, format, RPC and evidence rule —
+> read [PROJECT.md](PROJECT.md).
+
 This guide covers setting up and developing Remap Studios locally.
 
 ## Prerequisites

@@ -1353,7 +1353,7 @@ ipcMain.handle("dialog:openFile", async () => {
         "safetensors", "pt", "pth", "bin", "ckpt",
         "gguf", "onnx", "h5", "hdf5", "pb", "tflite",
         "pkl", "pickle", "joblib", "npy", "npz",
-        "ipynb", "json", "yaml", "yml",
+        "ipynb", "py", "json", "yaml", "yml",
         "mlmodel", "mlpackage", "weights", "dat",
         "model", "caffemodel",
       ]},
@@ -1365,6 +1365,8 @@ ipcMain.handle("dialog:openFile", async () => {
       { name: "TensorFlow", extensions: ["pb", "tflite"] },
       { name: "Pickle / Joblib", extensions: ["pkl", "pickle", "joblib"] },
       { name: "NumPy", extensions: ["npy", "npz"] },
+      { name: "Notebook", extensions: ["ipynb"] },
+      { name: "Python Model Definition", extensions: ["py"] },
     ],
     properties: ["openFile"],
   });
@@ -1397,6 +1399,25 @@ ipcMain.handle("dialog:openFolder", async () => {
     size: 0,
     isDirectory: true,
   };
+});
+
+// Open a model's source/definition file in the OS's default editor. This is
+// deliberately separate from app:openExternal, which only permits web URLs:
+// editing a local .py definition is a file action, not a navigation.
+ipcMain.handle("file:openInEditor", async (_event, filePath) => {
+  try {
+    if (!filePath || typeof filePath !== "string") {
+      return { ok: false, error: "No file path provided." };
+    }
+    const resolved = path.resolve(filePath);
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      return { ok: false, error: `File not found: ${resolved}` };
+    }
+    const failure = await shell.openPath(resolved);
+    return failure ? { ok: false, error: failure } : { ok: true, path: resolved };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
 });
 
 ipcMain.handle("dialog:saveFile", async () => {

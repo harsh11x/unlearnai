@@ -215,7 +215,10 @@ class UnlearnEngine:
                 failures.append(f"{name}: not a tensor")
                 continue
             try:
-                before = tensor.detach().float()
+                # Clone: a float32 detach is a view of the same storage, so an
+                # in-place edit would otherwise mutate `before` as well and the
+                # "changed" count would always come out as zero.
+                before = tensor.detach().float().clone()
                 prior_zeros = int((before == 0).sum())
                 prior_abs_mean = float(before.abs().mean()) if before.numel() else 0.0
 

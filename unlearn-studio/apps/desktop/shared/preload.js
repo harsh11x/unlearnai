@@ -86,6 +86,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
   checkForUpdates: () => ipcRenderer.invoke("app:checkUpdates"),
   getAppVersion: () => ipcRenderer.invoke("app:version"),
   openExternal: (url) => ipcRenderer.invoke("app:openExternal", url),
+  // Open a local source/definition file (e.g. a .py model) in the OS editor.
+  openInEditor: (filePath) => ipcRenderer.invoke("file:openInEditor", filePath),
 
   // Event listeners
   onBackendReady: (callback) => {

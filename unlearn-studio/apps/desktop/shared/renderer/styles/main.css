@@ -328,7 +328,9 @@ html, body {
 .modal-overlay {
   display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0;
   background: rgba(0,0,0,0.6);
-  z-index: 250;
+  /* Above app chrome and above the sign-in screen (z 10000); toasts sit at
+     20000 so a result message is never hidden behind an open dialog. */
+  z-index: 15000;
   justify-content: center; align-items: center;
 }
 .modal-overlay.visible { display: flex; }
@@ -343,6 +345,46 @@ html, body {
   display: flex; flex-direction: column;
   overflow: hidden;
 }
+
+/* Confirm, Recent Models and Privacy/Terms are built at runtime. They append
+   their overlay without the static `.visible` class and their panel carries
+   `.modal` rather than `.modal-panel`, so both need real styling here —
+   otherwise the dialog exists in the DOM but is never painted. */
+.modal-overlay.confirm-overlay { display: flex; }
+
+.modal {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-xl);
+  width: min(520px, 92vw);
+  max-height: 84vh;
+  display: flex; flex-direction: column;
+  overflow: hidden;
+  animation: morphIn 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.modal-header h3 {
+  font-family: var(--font-display); font-size: 14px; font-weight: 600; color: var(--text);
+}
+
+.modal-footer {
+  display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--border);
+}
+
+.legal-modal { width: min(620px, 94vw); max-width: 620px; }
+.legal-lead { margin: 0 0 14px; font-size: 12.5px; line-height: 1.6; color: var(--text); }
+.modal-body h4 {
+  margin: 16px 0 6px;
+  font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+  letter-spacing: 0.1em; text-transform: uppercase; color: var(--text-muted);
+}
+.legal-list { margin: 0 0 10px 16px; padding: 0; font-size: 12px; line-height: 1.65; color: var(--text-muted); }
+.legal-list li { margin-bottom: 2px; }
+.legal-list b { color: var(--text); font-weight: 600; }
+.legal-note { margin: 14px 0 0; font-size: 11px; color: var(--text-subtle); }
 
 .modal-header {
   display: flex; align-items: center; justify-content: space-between;
@@ -2252,6 +2294,15 @@ body.drag-active {
 .auth-toggle { margin-top: 16px; font-size: 12px; color: var(--text-subtle); }
 .auth-toggle-btn { background: none; border: none; color: var(--text); font-size: 12px; cursor: pointer; text-decoration: underline; font-family: var(--font-body); }
 .auth-terms { margin-top: 12px; font-size: 10px; color: var(--text-subtle); line-height: 1.5; }
+.auth-legal-link {
+  background: none; border: none; padding: 0; margin: 0; font: inherit;
+  color: var(--text); cursor: pointer;
+  text-decoration: underline; text-underline-offset: 2px;
+  text-decoration-color: var(--border);
+  transition: color var(--transition-fast), text-decoration-color var(--transition-fast);
+}
+.auth-legal-link:hover { color: var(--info); text-decoration-color: currentColor; }
+.auth-legal-link:focus-visible { outline: 1px solid var(--info); outline-offset: 2px; border-radius: 2px; }
 
 /* ══════════════════════════════════════════════════════
    3D VIEWPORT — HUD, LEGEND, NODE INSPECTOR
@@ -3084,7 +3135,7 @@ body.drag-active {
 .btn-danger:hover { background: #dc2626 !important; }
 
 /* ── Recent models ── */
-.recent-modal { width: min(560px, 92vw); }
+.recent-modal { width: min(560px, 92vw); max-width: 560px; }
 .recent-body { display: flex; flex-direction: column; gap: 2px; max-height: 52vh; overflow-y: auto; }
 .recent-row {
   display: grid;
@@ -3264,3 +3315,163 @@ html[data-anim="off"] *, html[data-anim="off"] *::before, html[data-anim="off"] 
   animation-iteration-count: 1 !important;
   transition-duration: 0.01ms !important;
 }
+
+/* ── Unlearn node targeting ──
+   Explicit node selection is the only thing the surgery backend trusts, so the
+   queue, its counts and its destructive actions are visually first-class rather
+   than hidden behind a dialog. */
+.config-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 16px;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--bg-active);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  vertical-align: middle;
+}
+.config-hint {
+  margin: 4px 0 8px;
+  color: var(--text-subtle);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.unlearn-node-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0;
+}
+.btn-mini {
+  padding: 4px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text);
+  font-family: var(--font-body);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+.btn-mini:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--border-focus); }
+.btn-mini:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-danger-outline {
+  padding: 5px 9px;
+  border: 1px solid rgba(248, 81, 73, 0.55);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--danger);
+  font-family: var(--font-body);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+.btn-danger-outline:hover:not(:disabled) { background: var(--danger-dim); border-color: var(--danger); }
+.btn-danger-outline:disabled { opacity: 0.4; cursor: not-allowed; }
+.unlearn-node-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-height: 128px;
+  overflow-y: auto;
+  padding: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.unlearn-node-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 3px 2px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+.unlearn-node-chip.deleted {
+  border-color: rgba(248, 81, 73, 0.55);
+  color: var(--danger);
+  background: var(--danger-dim);
+}
+/* Ablated: still in the model and the export, but zeroed — warning, not danger. */
+.unlearn-node-chip.ablated {
+  border-color: rgba(234, 179, 8, 0.55);
+  color: var(--warning);
+  background: rgba(234, 179, 8, 0.08);
+}
+.unlearn-node-name {
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.unlearn-node-x {
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--text-subtle);
+  font-size: 12px;
+  line-height: 12px;
+  cursor: pointer;
+}
+.unlearn-node-x:hover { background: var(--bg-hover); color: var(--text); }
+.unlearn-node-empty { color: var(--text-subtle); font-size: 11px; font-style: italic; }
+.config-range input[type="range"]:disabled { opacity: 0.35; cursor: not-allowed; }
+
+/* ── Retrain (LoRA) ──
+   A real gradient run needs a tokenizer and optional packages. The panel
+   reports exactly what is missing rather than offering a button that cannot
+   work. */
+.retrain-section {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.retrain-section .btn-secondary {
+  font-size: 11px;
+  padding: 5px 9px;
+}
+.retrain-blockers {
+  margin: 6px 0 6px 16px;
+  padding: 0;
+  color: var(--warning);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.retrain-blockers li { margin: 2px 0; }
+
+/* ── Python model definition card ── */
+.py-def-cls {
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+.py-def-cls:last-child { border-bottom: 0; }
+.py-def-cls-name {
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.py-def-bases {
+  margin-left: 4px;
+  color: var(--text-subtle);
+  font-size: 10px;
+}
+.py-def-cls-meta {
+  margin-top: 2px;
+  color: var(--text-subtle);
+  font-size: 10px;
+}
+.py-def-open { width: 100%; margin-top: 8px; font-size: 11px; }

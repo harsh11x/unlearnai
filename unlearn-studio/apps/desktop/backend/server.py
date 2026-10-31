@@ -39,6 +39,7 @@ _unlearn_engine_mod = _try_import("unlearn_engine")
 _eval_engine_mod = _try_import("eval_engine")
 _device_manager_mod = _try_import("device_manager")
 _weight_editor_mod = _try_import("weight_editor")
+_node_editor_mod = _try_import("node_editor")
 
 
 class Backend:
@@ -56,7 +57,14 @@ class Backend:
             _weight_editor_mod.GGUFWeightEditor(self.model_loader)
             if _weight_editor_mod and self.model_loader else None
         )
-        self.last_gguf_job = None
+        # Model-agnostic tensor surgery: live state dicts and quantized GGUF
+        # both go through here, so node deletion has one real implementation.
+        self.node_editor = (
+            _node_editor_mod.NodeEditor()
+            if _node_editor_mod else None
+        )
+        self.last_surgery_job = None
+        self.retrain_jobs = {}
 
     def _missing_dep_error(self, what: str) -> dict:
         missing = "; ".join(_IMPORT_ERRORS) if _IMPORT_ERRORS else "unknown import failure"
@@ -116,9 +124,11 @@ class Backend:
             self.current_model, self.current_metadata = self.model_loader.load_folder(path)
         else:
             self.current_model, self.current_metadata = self.model_loader.load(path)
-        # Point the weight editor at the new file (clears any prior edits).
+        # Point both editors at the new file (clears any prior edits).
         if self.weight_editor is not None:
             self.weight_editor.attach(self.model_loader)
+        self._attach_node_editor()
+        self.last_surgery_job = None
         return self.current_metadata
 
     def _model_load_folder(self, path: str) -> dict:
@@ -131,7 +141,24 @@ class Backend:
                 "file_not_found": True,
             }
         self.current_model, self.current_metadata = self.model_loader.load_folder(path)
+        # A folder load must also clear a previous GGUF attachment; otherwise
+        # stats and imports keep pointing at the file that was open before.
+        if self.weight_editor is not None:
+            self.weight_editor.attach(self.model_loader)
+        self._attach_node_editor()
+        self.last_surgery_job = None
         return self.current_metadata
+
+    def _attach_node_editor(self):
+        """Give the node editor the live weights, or the GGUF stream editor."""
+        if self.node_editor is None:
+            return
+        gguf = (
+            self.weight_editor
+            if self._is_metadata_only_model() and self.weight_editor is not None
+            else None
+        )
+        self.node_editor.attach(self.current_model, self.current_metadata, gguf)
 
     def _model_layers(self) -> dict:
         """Get structured layer information for the loaded model."""
@@ -174,6 +201,16 @@ class Backend:
         statistics are returned — the same numbers a Safetensors model would
         report, just computed in streaming chunks.
         """
+        definition = (self.current_metadata or {}).get("format") == "python"
+        if definition:
+            return {
+                "error": (
+                    "This file is a Python model definition. It contains code, not "
+                    "numeric weights, so there are no tensor statistics to show. "
+                    "Load the saved .safetensors/.pt checkpoint to inspect weights."
+                ),
+                "python_definition": True,
+            }
         if self._is_metadata_only_model() and self.weight_editor is not None:
             result = self.weight_editor.stats(tensor_name)
             if "error" not in result:
@@ -185,7 +222,13 @@ class Backend:
             return self._missing_dep_error("compute weight statistics")
         if self.current_model is None:
             return {"error": "No model loaded", "no_model": True}
-        return self.weight_analyzer.tensor_stats(self.current_model, tensor_name)
+        result = self.weight_analyzer.tensor_stats(self.current_model, tensor_name)
+        # An edited tensor's statistics already include the edit (it is applied
+        # in place), but the inspector also needs the edit log to badge it.
+        if self.node_editor is not None and isinstance(result, dict) and "error" not in result:
+            result["edits"] = self.node_editor.edits_for(tensor_name)
+            result["deleted"] = self.node_editor.is_deleted(tensor_name)
+        return result
 
     def _weight_list(self) -> dict:
         """List all tensors with names, shapes, dtypes, sizes."""
@@ -236,83 +279,122 @@ class Backend:
                     label = from_gguf_dequant.type_name(type_id) if from_gguf_dequant else str(type_id)
                     unsupported[label] = unsupported.get(label, 0) + 1
 
+        ops = _node_editor_mod.OPERATIONS if _node_editor_mod else (
+            _weight_editor_mod.OPERATIONS if _weight_editor_mod else ()
+        )
+        help_text = _node_editor_mod.DESCRIPTIONS if _node_editor_mod else (
+            _weight_editor_mod.DESCRIPTIONS if _weight_editor_mod else {}
+        )
+        definition_only = (self.current_metadata or {}).get("format") == "python"
         return {
             "model_loaded": self.current_metadata is not None,
             "quantized": bool(gguf),
-            "editable": bool(gguf) or self.current_model is not None,
-            "operations": list(_weight_editor_mod.OPERATIONS) if _weight_editor_mod else [],
-            "operation_help": dict(_weight_editor_mod.DESCRIPTIONS) if _weight_editor_mod else {},
+            "python_definition": bool(definition_only),
+            "editable": bool(self.node_editor and self.node_editor._available()),
+            "operations": list(ops),
+            "operation_help": dict(help_text),
             "readable_tensors": len(supported) if gguf else None,
             "unreadable_quant_types": unsupported if gguf else None,
-            "pending": self.weight_editor.pending() if gguf else None,
+            "pending": self.node_editor.pending() if self.node_editor else {
+                "edited": {}, "deleted": [], "edit_count": 0, "delete_count": 0,
+            },
         }
 
     def _tensor_edit(self, tensor_name: str, op: str, params: dict = None) -> dict:
-        """Apply a modification to a tensor's weights."""
-        if self._is_metadata_only_model() and self.weight_editor is not None:
-            return self.weight_editor.edit(tensor_name, op, params)
-        if self.current_model is None:
+        """Apply a modification to a tensor's weights (with exact undo)."""
+        if self.node_editor is None or not self.node_editor._available():
             return {"error": "No model loaded"}
-
-        # Live torch state dict: apply directly.
-        if tensor_name not in self.current_model:
-            return {"error": f"Tensor '{tensor_name}' not found"}
-        tensor = self.current_model[tensor_name]
-        import torch as _torch
-        with _torch.no_grad():
-            if op == "zero":
-                tensor.zero_()
-            elif op == "scale":
-                tensor.mul_(float((params or {}).get("factor", 1.0)))
-            elif op == "shift":
-                tensor.add_(float((params or {}).get("value", 0.0)))
-            elif op == "clamp":
-                lo = (params or {}).get("min")
-                hi = (params or {}).get("max")
-                tensor.clamp_(min=lo, max=hi)
-            elif op == "add_noise":
-                std = float((params or {}).get("std", 0.01))
-                tensor.add_(_torch.randn_like(tensor) * std)
-            elif op == "prune":
-                frac = max(0.0, min(0.99, float((params or {}).get("fraction", 0.1))))
-                if frac > 0:
-                    thr = _torch.quantile(tensor.abs().flatten().float(), frac)
-                    tensor.masked_fill_(tensor.abs() <= thr, 0.0)
-            elif op == "randomize":
-                std = float((params or {}).get("std", 0.02))
-                tensor.normal_(0.0, std)
-            else:
-                return {"error": f"Unknown operation '{op}'"}
+        result = self.node_editor.apply([tensor_name], op, params)
+        if "error" in result:
+            return result
         return {
             "ok": True,
             "tensor": tensor_name,
             "op": op,
-            "message": f"{tensor_name}: {op} applied",
+            "edits": (result.get("edits") or {}).get(tensor_name, []),
+            "params_modified": result.get("params_modified", 0),
+            "message": result.get("message", f"{tensor_name}: {op} applied"),
         }
 
     def _tensor_delete(self, tensor_name: str, deleted: bool = True) -> dict:
-        """Exclude a tensor from the exported model (or restore it)."""
-        if self._is_metadata_only_model() and self.weight_editor is not None:
-            return self.weight_editor.delete(tensor_name, deleted)
-        if self.current_model is None:
+        """Remove a node from the model/export, or restore it, exactly.
+
+        This is the Weight Explorer's Delete button: "delete" there means the
+        tensor is absent from the exported checkpoint (mode="remove"), which
+        matches what the inspector tells the user. The Unlearn panel offers
+        ablation separately, where the tensor stays and is exported as zeros.
+        """
+        if self.node_editor is None or not self.node_editor._available():
             return {"error": "No model loaded"}
         if deleted:
-            self.current_model.pop(tensor_name, None)
-            return {"ok": True, "tensor": tensor_name, "deleted": True,
-                    "message": f"{tensor_name} removed from the model"}
-        return {"error": "Restoring a deleted tensor requires reloading the model."}
+            result = self.node_editor.delete([tensor_name], mode="remove")
+            if "error" in result:
+                return result
+            return {
+                "ok": True,
+                "tensor": tensor_name,
+                "deleted": True,
+                "params_affected": result.get("params_affected", 0),
+                "message": result.get("message", f"{tensor_name} deleted"),
+            }
+        result = self.node_editor.restore([tensor_name])
+        if "error" in result:
+            return result
+        return {
+            "ok": True,
+            "tensor": tensor_name,
+            "deleted": False,
+            "message": f"{tensor_name} restored to its original weights.",
+        }
 
     def _tensor_reset(self) -> dict:
-        """Discard all pending weight edits."""
-        if self.weight_editor is not None:
-            return self.weight_editor.reset()
-        return {"ok": True, "message": "Nothing to reset."}
+        """Discard every pending weight edit and node deletion."""
+        restored = 0
+        if self.node_editor is not None and self.node_editor._available():
+            result = self.node_editor.restore()
+            restored = int(result.get("restored") or 0)
+        if self.unlearn_engine is not None:
+            try:
+                restored += int(self.unlearn_engine.restore() or 0)
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "restored": restored,
+            "message": (f"Restored {restored} tensor(s); all pending edits discarded."
+                        if restored else "Nothing to reset."),
+        }
 
     def _tensor_pending(self) -> dict:
         """Everything queued for the next export."""
-        if self.weight_editor is not None:
-            return self.weight_editor.pending()
+        if self.node_editor is not None:
+            return self.node_editor.pending()
         return {"edited": {}, "deleted": [], "edit_count": 0, "delete_count": 0}
+
+    # ── Node targets (batch, used by the Unlearn panel) ──
+
+    def _node_apply(self, names, op: str = "zero", params: dict = None) -> dict:
+        """Apply one operation to a list of selected nodes."""
+        if self.node_editor is None or not self.node_editor._available():
+            return {"error": "No model loaded"}
+        return self.node_editor.apply(list(names or []), op, params or {})
+
+    def _node_delete(self, names, mode: str = "ablate") -> dict:
+        """Delete the selected nodes from the loaded model."""
+        if self.node_editor is None or not self.node_editor._available():
+            return {"error": "No model loaded"}
+        return self.node_editor.delete(list(names or []), mode=mode)
+
+    def _node_restore(self, names=None) -> dict:
+        """Restore selected nodes, or every edited/deleted node."""
+        if self.node_editor is None or not self.node_editor._available():
+            return {"error": "No model loaded"}
+        return self.node_editor.restore(list(names) if names else None)
+
+    def _node_pending(self) -> dict:
+        if self.node_editor is None:
+            return {"edited": {}, "deleted": [], "edit_count": 0, "delete_count": 0}
+        return self.node_editor.pending()
 
     def _tensor_export_one(self, name: str = None, path: str = None) -> dict:
         """Write ONE tensor (with pending edits applied) to its own file.
@@ -471,189 +553,205 @@ class Backend:
         """
         if path is None or not isinstance(path, str):
             return {"error": "No export path provided."}
-        if self._is_metadata_only_model() and self.weight_editor is not None:
-            try:
-                result = self.weight_editor.export(path, dtype=dtype)
-                result["message"] = (
-                    f"Exported {result['tensor_count']} tensors to Safetensors. "
-                    f"Reload this file to run gradient-based unlearning."
-                )
-                if verify:
-                    check = self._verify_export(path)
-                    result["verification"] = check
-                    if not check.get("ok"):
-                        result["error"] = f"Export written but failed verification: {check.get('error')}"
-                        return result
-                    result["message"] += f" Verified: {check['tensor_count']} tensors readable."
-                return result
-            except ValueError as e:
-                return {"error": str(e)}
-            except OSError as e:
-                return {"error": f"Could not write {path}: {e}"}
-        if self.current_model is None:
+        if self.node_editor is None or not self.node_editor._available():
             return {"error": "No model loaded"}
-        return {"error": "Export is only implemented for quantized (GGUF) models right now."}
+        try:
+            result = self.node_editor.export(path, dtype=dtype, verify=verify)
+        except ValueError as e:
+            return {"error": str(e)}
+        except OSError as e:
+            return {"error": f"Could not write {path}: {e}"}
 
-    # ── Unlearning a quantized model via weight surgery ──
+        omitted = int(result.get("deleted_omitted") or 0)
+        ablated = int(result.get("ablated_written") or 0)
+        result["message"] = (
+            f"Exported {result.get('tensor_count', 0)} tensors to Safetensors"
+            + (f", omitting {omitted} removed node(s)" if omitted else "")
+            + (f", writing {ablated} ablated node(s) as zeros" if ablated else "")
+            + ". Reload this file to inspect the edited weights."
+        )
+        check = result.get("verification")
+        if verify and check is not None:
+            if not check.get("ok"):
+                result["error"] = f"Export written but failed verification: {check.get('error')}"
+                return result
+            result["message"] += f" Verified: {check.get('tensor_count')} tensors readable."
+        return result
 
-    def _unlearn_gguf(self, config: dict) -> dict:
+    # ── Unlearning via targeted node surgery ──
+
+    # The UI's method names predate this implementation. Gradient methods are
+    # accepted but mapped onto the closest real tensor operation, because a
+    # weights-only checkpoint has no autograd graph to train. The result always
+    # records the mapping; it never claims a gradient step happened.
+    UNLEARN_OP_ALIASES = {
+        "node_ablation": ("zero", {}),
+        "magnitude_prune": ("prune", {}),
+        "noise_injection": ("add_noise", {}),
+        "attenuate": ("scale", {}),
+        "gradient_forgetting": ("zero", {}),
+        "gradient_forget": ("zero", {}),
+        "gradient_baseline": ("zero", {}),
+        "retain_aware": ("scale", {}),
+        "knowledge_distill": ("scale", {}),
+    }
+
+    def _unlearn_nodes(self, config: dict) -> dict:
         """
-        Apply unlearning to a GGUF model through targeted weight surgery.
+        Apply real tensor surgery to the selected nodes.
 
-        Gradient descent is impossible here: the weights are quantized and the
-        whole model will not fit in memory, so there is no autograd graph to
-        train. What *is* possible — and is a legitimate, well-established family
-        of unlearning methods — is to rewrite specific weights directly:
+        This is the only unlearning path that can be honest for a weights-only
+        checkpoint: no forward pass, tokenizer or dataset exists, so gradient
+        descent is impossible. Each selected tensor is edited in place (zeroed,
+        pruned, attenuated or noised), the exact parameter count that changed is
+        reported, and the original values are retained for an exact restore.
 
-          node_ablation    zero the targeted tensors
-          magnitude_prune  sparsify them, keeping only the largest magnitudes
-          noise_injection  add calibrated noise to degrade the memorized signal
-          attenuate        scale the contribution down
-
-        The chosen tensors come from `nodes` (explicit list) or `target`
-        (matched against tensor names). Every change is recorded in the weight
-        editor, so it is visible in the properties panel, reversible with
-        tensor_reset, and written out by tensor_export.
+        Target selection is never guessed. Explicit ``nodes`` are used, or a
+        name match on ``target`` when one exists. Otherwise the job refuses and
+        tells the caller to select nodes.
         """
-        if self.weight_editor is None:
+        if self.node_editor is None or not self.node_editor._available():
             return self._missing_dep_error("run unlearning")
 
-        config = config or {}
-        method = config.get("method", "node_ablation")
-        if method not in ("node_ablation", "magnitude_prune", "noise_injection", "attenuate"):
-            # Gradient methods are not meaningful on a quantized file — map them
-            # onto the closest surgery so the user still gets a real result.
-            method = "node_ablation"
+        config = dict(config or {})
+        requested = str(config.get("method") or "retain_aware")
+        op, params = self.UNLEARN_OP_ALIASES.get(requested, ("zero", {}))
+        params = dict(params)
+        if op == "prune":
+            params["fraction"] = float(config.get("fraction", 0.35))
+        elif op == "scale":
+            params["factor"] = float(config.get("factor", 0.25))
+        elif op == "add_noise":
+            params["std"] = float(config.get("noise_std", 0.02))
 
-        nodes = config.get("nodes") or []
-        target = (config.get("target") or "").strip()
-
-        names = [n for n in nodes if self.weight_editor.supports(n)]
-        targeting = "explicit tensor list" if names else ""
-        available = self.weight_editor.tensor_names()
+        names = [n for n in (config.get("nodes") or []) if self.node_editor.supports(n)]
+        targeting = "explicit node selection" if names else "no selection"
+        target = str(config.get("target") or "").strip()
 
         if not names and target:
-            # Fall back to matching the target string against tensor names.
             needle = target.lower()
-            names = [n for n in available if needle in n.lower() and self.weight_editor.supports(n)]
+            names = [
+                n for n in self.node_editor.names()
+                if needle in n.lower() and self.node_editor.supports(n)
+            ]
             if names:
                 targeting = f"heuristic name match on '{target}'"
 
         if not names:
-            # Deliberately no "largest tensors" fallback. Editing arbitrary
-            # weights would produce a result labelled with the requested target
-            # that has nothing to do with it. Refuse, and name the candidates.
-            usable = [n for n in available if self.weight_editor.supports(n)]
-            sample = ", ".join(usable[:8]) if usable else "none"
+            available = [n for n in self.node_editor.names() if self.node_editor.supports(n)]
+            sample = ", ".join(available[:8]) if available else "none"
             return {
                 "error": (
-                    f"No editable tensors matched target '{target}'. Tensors are not "
-                    f"selected arbitrarily, because changing unrelated weights would "
-                    f"not do what the target implies. Select nodes in the graph, or "
-                    f"choose from: {sample}"
-                )
+                    f"No node was selected for target '{target or '(none)'}'. "
+                    "Tensors are not chosen arbitrarily, because editing unrelated "
+                    "weights would not do what the target implies. Select nodes in "
+                    "the graph or weight list first. Available tensors include: "
+                    f"{sample}"
+                ),
+                "needs_nodes": True,
+                "available_count": len(available),
+                "available_sample": available[:12],
             }
 
-        op_map = {
-            "node_ablation": ("zero", {}),
-            "magnitude_prune": ("prune", {"fraction": float(config.get("fraction", 0.35))}),
-            "noise_injection": ("add_noise", {"std": float(config.get("noise_std", 0.02))}),
-            "attenuate": ("scale", {"factor": float(config.get("factor", 0.25))}),
-        }
-        op, params = op_map[method]
+        result = self.node_editor.apply(names, op, params)
+        if "error" in result:
+            return result
 
-        applied = []
-        failed = []
-        for name in names:
-            res = self.weight_editor.edit(name, op, params)
-            if "error" in res:
-                failed.append({"tensor": name, "error": res["error"]})
-            else:
-                applied.append(name)
-
-        if not applied:
-            return {
-                "error": "None of the selected tensors could be modified.",
-                "failures": failed,
-            }
-
-        # A completed surgery job is reported synchronously: there is no
-        # training loop to poll. The renderer treats a returned job_id as a
-        # finished job once its progress shows completed.
+        applied = result.get("tensors") or []
+        changed = int(result.get("params_modified") or 0)
         job_id = f"surgery-{int(time.time())}"
         summary = {
             "job_id": job_id,
-            "method": method,
-            "technique": "weight surgery (quantized model)",
+            "method": op,
+            "requested_method": requested,
+            "method_remapped_from": requested if requested != op else None,
+            "technique": (
+                "weight surgery on a quantized model" if self.node_editor.is_gguf()
+                else "in-place tensor surgery on the loaded state dict"
+            ),
             "targeting": targeting,
             "tensors_modified": applied,
             "tensor_count": len(applied),
-            "failures": failed,
+            "detail": result.get("details") or [],
+            "failures": result.get("failures") or [],
+            "params_modified": changed,
+            "params_modified_is_size": bool(result.get("params_modified_is_size")),
+            "nodes_erased": len(applied),
+            "total_nodes": len(applied),
             "status": "completed",
             "progress": 100,
             "phase": "completed",
+            "elapsed": 0,
             "message": (
-                f"Applied {method} to {len(applied)} tensor(s). "
-                "Review the changes in Properties, then export to Safetensors "
-                "to train the result further."
+                f"{op} applied to {len(applied)} node(s); {changed:,} parameters "
+                f"changed. This is exact tensor surgery, not gradient training — "
+                f"no capability score is claimed. Undo restores the originals; "
+                f"Export writes the edited weights."
             ),
         }
-        self.last_gguf_job = summary
+        self.last_surgery_job = summary
         return summary
 
-    # ── Unlearning ──
-
     def _unlearn_start(self, config: dict) -> dict:
-        """Start an unlearning job. Runs in a background thread."""
-        if self.unlearn_engine is None:
-            return self._missing_dep_error("run unlearning")
-        if self.current_model is None:
-            if self._is_metadata_only_model() and self.weight_editor is not None:
-                return self._unlearn_gguf(config)
+        """Run unlearning as real node surgery on the loaded weights."""
+        if (self.current_metadata or {}).get("format") == "python":
+            return {
+                "error": (
+                    "This is a Python model definition, not a checkpoint. There are "
+                    "no numeric weights to edit or unlearn. Load the saved "
+                    ".safetensors/.pt weights for this definition instead."
+                ),
+                "definition_only": True,
+            }
+        if self.node_editor is not None and self.node_editor._available():
+            return self._unlearn_nodes(config)
+        if self.unlearn_engine is not None and self.current_model is not None:
+            job_id = self.unlearn_engine.start(
+                model=self.current_model,
+                config=config,
+                device=self.device_manager.device if self.device_manager else "cpu",
+                callback=self._unlearn_progress_callback,
+            )
+            return {"job_id": job_id, "status": "started"}
+        if self.current_model is None and not self._is_metadata_only_model():
             return {"error": "No model loaded"}
+        return self._missing_dep_error("run unlearning")
 
-        job_id = self.unlearn_engine.start(
-            model=self.current_model,
-            config=config,
-            device=self.device_manager.device,
-            callback=self._unlearn_progress_callback,
-        )
-        return {"job_id": job_id, "status": "started"}
-
-    def _unlearn_progress(self, job_id: str) -> dict:
-        """
-        Current progress of an unlearning job.
-
-        Weight-surgery jobs on a quantized model finish synchronously, so their
-        summary is returned directly rather than polled from the engine.
-        """
-        job = getattr(self, "last_gguf_job", None)
+    def _unlearn_progress(self, job_id: str = None) -> dict:
+        """Current progress of a surgery job (which completes synchronously)."""
+        if not job_id:
+            return {"error": "No job_id provided."}
+        job = getattr(self, "last_surgery_job", None)
         if job and job.get("job_id") == job_id:
             return job
         if self.unlearn_engine is None:
-            return self._missing_dep_error("run unlearning")
+            return self._missing_dep_error("read unlearning progress")
         return self.unlearn_engine.get_progress(job_id)
 
-    def _unlearn_cancel(self, job_id: str) -> dict:
-        """Cancel a running unlearning job."""
-        job = getattr(self, "last_gguf_job", None)
+    def _unlearn_cancel(self, job_id: str = None) -> dict:
+        """Cancel a running job. Surgery jobs are already finished."""
+        if not job_id:
+            return {"error": "No job_id provided."}
+        job = getattr(self, "last_surgery_job", None)
         if job and job.get("job_id") == job_id:
-            return {"status": "cancelled"}
+            return {"status": "completed", "cancelled": False,
+                    "message": "Tensor surgery is synchronous, so this job already finished."}
         if self.unlearn_engine is None:
-            return self._missing_dep_error("run unlearning")
+            return self._missing_dep_error("cancel unlearning")
         self.unlearn_engine.cancel(job_id)
         return {"status": "cancelled"}
 
     def _unlearn_stop(self) -> dict:
-        """
-        Stop the current edit job and put the touched tensors back.
-
-        The engine holds clones of exactly the tensors it modified, so restore
-        is exact and does not need a full copy of the model.
-        """
-        if self.unlearn_engine is None:
-            return self._missing_dep_error("revert edits")
-        restored = self.unlearn_engine.restore()
+        """Undo every tensor this session changed, exactly."""
+        restored = 0
+        if self.node_editor is not None and self.node_editor._available():
+            result = self.node_editor.restore()
+            restored += int(result.get("restored") or 0)
+        if self.unlearn_engine is not None:
+            try:
+                restored += int(self.unlearn_engine.restore() or 0)
+            except Exception:
+                pass
         return {"status": "stopped", "restored_tensors": restored}
 
     def _unlearn_progress_callback(self, job_id: str, data: dict):
@@ -661,14 +759,231 @@ class Backend:
         # Store progress data — the Electron side polls _unlearn_progress
         pass
 
+    # ── Retraining (real LoRA fit via the repository's fabric trainer) ──
+
+    def _repo_on_path(self) -> str:
+        """Make the repository's `ml` package importable from this backend."""
+        root = self._repo_root()
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        return root
+
+    def _retrain_source(self) -> dict:
+        """The trainable model behind the current load, if there is one."""
+        meta = self.current_metadata or {}
+        source = meta.get("source_dir")
+        if not source:
+            candidate = meta.get("path")
+            if candidate and os.path.isdir(candidate):
+                source = candidate
+        if not source or not os.path.isdir(source):
+            return {"base_model": None, "reason": (
+                "Retraining needs a HuggingFace model directory (config.json, "
+                "tokenizer files and weight files). A single .safetensors/.gguf "
+                "file has no architecture or tokenizer, so no forward pass can run."
+            )}
+        config_path = os.path.join(source, "config.json")
+        if not os.path.exists(config_path):
+            return {"base_model": None, "reason": f"{source} has no config.json."}
+        tokenizer_markers = (
+            "tokenizer.json", "tokenizer_config.json", "tokenizer.model",
+            "vocab.json", "merges.txt", "spiece.model", "sentencepiece.bpe.model",
+        )
+        if not any(os.path.exists(os.path.join(source, name)) for name in tokenizer_markers):
+            return {"base_model": None, "reason": (
+                f"{source} has no tokenizer files. LoRA training needs a tokenizer "
+                "to turn the probe text into tokens."
+            )}
+        return {"base_model": os.path.abspath(source), "reason": None}
+
+    def _retrain_preflight(self, capability: str = "python") -> dict:
+        """Report exactly what is needed to train, without pretending to train.
+
+        Training is a genuine gradient run through ml.modules.trainer, which
+        requires transformers + peft and a tokenizer. When any of that is
+        missing this returns the blockers instead of failing mid-run.
+        """
+        self._repo_on_path()
+        import importlib.util
+
+        source = self._retrain_source()
+        blockers = []
+        if source["base_model"] is None:
+            blockers.append(source["reason"])
+
+        deps = {}
+        for name in ("torch", "transformers", "peft"):
+            deps[name] = importlib.util.find_spec(name) is not None
+            if not deps[name]:
+                blockers.append(
+                    f"Python package '{name}' is not installed for this backend."
+                )
+
+        examples = []
+        retain = []
+        probe_hash = ""
+        capability_norm = str(capability or "python").strip().lower()
+        try:
+            from ml.capabilities import register_capabilities
+            specs = register_capabilities()
+            if capability_norm not in specs:
+                blockers.append(
+                    f"Unknown capability '{capability}'. Available: "
+                    + ", ".join(sorted(specs))
+                )
+            else:
+                spec = specs[capability_norm]
+                examples = list(spec.examples)
+                retain = list(spec.retain_examples)
+                probe_hash = spec.probe_suite_hash
+        except Exception as exc:
+            blockers.append(f"Could not load capability probes: {type(exc).__name__}: {exc}")
+
+        if not examples:
+            blockers.append("No training examples were found for that capability.")
+
+        return {
+            "ready": not blockers,
+            "blockers": blockers,
+            "dependencies": deps,
+            "base_model": source["base_model"],
+            "capability": capability_norm,
+            "example_count": len(examples),
+            "retain_count": len(retain),
+            "probe_suite_hash": probe_hash,
+            "install_command": (
+                "python3 -m pip install transformers peft accelerate"
+                if not (deps.get("transformers") and deps.get("peft")) else None
+            ),
+            "note": (
+                "This trains a LoRA delta against the loaded HuggingFace directory. "
+                "It is a real gradient run, but the resulting module is reported "
+                "unverified unless it is scored against probes."
+            ),
+        }
+
+    def _retrain_start(self, config: dict) -> dict:
+        """Start a real LoRA training run in the background."""
+        self._repo_on_path()
+        config = dict(config or {})
+        capability = str(config.get("capability") or config.get("target") or "python")
+        pre = self._retrain_preflight(capability)
+        if not pre.get("ready"):
+            return {
+                "error": "Retraining cannot start — preflight found blockers.",
+                "blockers": pre.get("blockers") or [],
+                "preflight": pre,
+                "missing_dependencies": True,
+            }
+
+        job_id = f"retrain-{int(time.time())}-{len(self.retrain_jobs) + 1}"
+        job = {
+            "job_id": job_id,
+            "id": job_id,
+            "status": "running",
+            "phase": "loading base model",
+            "progress": 0,
+            "current_step": 0,
+            "total_steps": int(config.get("num_steps", 60) or 60),
+            "metrics": {"total_loss": [], "forget_loss": [], "retain_loss": []},
+            "capability": capability,
+            "base_model": pre.get("base_model"),
+            "start_time": time.time(),
+            "elapsed": 0,
+            "message": None,
+            "error": None,
+        }
+        self.retrain_jobs[job_id] = job
+
+        thread = threading.Thread(
+            target=self._run_retrain, args=(job, config, pre), daemon=True
+        )
+        thread.start()
+        return {"job_id": job_id, "status": "started", "preflight": pre}
+
+    def _run_retrain(self, job: dict, config: dict, pre: dict) -> None:
+        """Worker: fit the LoRA with the repository's trainer, report progress."""
+        try:
+            from ml.capabilities import get_capability
+            from ml.modules.trainer import TrainConfig, train_module
+
+            spec = get_capability(job["capability"])
+            train_config = TrainConfig(
+                capability=job["capability"],
+                num_steps=int(config.get("num_steps", 60) or 60),
+                learning_rate=float(config.get("learning_rate", 2e-4) or 2e-4),
+                batch_size=int(config.get("batch_size", 2) or 2),
+                lora_r=int(config.get("lora_r", 8) or 8),
+                retain_weight=float(config.get("retain_weight", 1.0) or 1.0),
+                device=(
+                    self.device_manager.device
+                    if self.device_manager is not None
+                    and self.device_manager.device in ("cuda", "mps", "cpu")
+                    else None
+                ),
+            )
+
+            def on_progress(entry: dict) -> None:
+                job["current_step"] = int(entry.get("step", 0))
+                job["progress"] = round(float(entry.get("progress", 0)) * 100, 1)
+                job["phase"] = "training LoRA"
+                job["metrics"]["total_loss"].append(entry.get("total_loss"))
+                job["metrics"]["forget_loss"].append(entry.get("forget_loss"))
+                if entry.get("retain_loss") is not None:
+                    job["metrics"]["retain_loss"].append(entry.get("retain_loss"))
+                job["elapsed"] = round(time.time() - job["start_time"], 1)
+
+            manifest = train_module(
+                base_model=pre["base_model"],
+                examples=list(spec.examples),
+                retain_examples=list(spec.retain_examples),
+                config=train_config,
+                output_root=self._fabric_root(),
+                probe_suite=spec.probe_suite.name,
+                probe_suite_hash=spec.probe_suite_hash,
+                progress=on_progress,
+                notes=(
+                    "Trained from the desktop app's Retrain action. Not scored: "
+                    "the manifest stays unverified until probes are run."
+                ),
+            )
+            job["status"] = "completed"
+            job["phase"] = "completed"
+            job["progress"] = 100
+            job["module"] = manifest.to_dict() if hasattr(manifest, "to_dict") else {}
+            job["module_dir"] = str(os.path.join(self._fabric_root(), getattr(manifest, "id", "")))
+            job["message"] = (
+                f"Trained LoRA '{manifest.id}' for capability '{job['capability']}' "
+                f"({job['total_steps']} steps). Saved to {job['module_dir']}. "
+                "Verification is False until the module is scored against its probes."
+            )
+        except Exception as exc:
+            job["status"] = "failed"
+            job["phase"] = "error"
+            job["error"] = f"{type(exc).__name__}: {exc}"
+            job["traceback"] = traceback.format_exc()[-2000:]
+        finally:
+            job["elapsed"] = round(time.time() - job["start_time"], 1)
+
+    def _retrain_progress(self, job_id: str = None) -> dict:
+        if not job_id:
+            return {"error": "No job_id provided."}
+        job = self.retrain_jobs.get(job_id)
+        if job is None:
+            return {"error": "Retrain job not found"}
+        job["elapsed"] = round(time.time() - job["start_time"], 1)
+        return job
+
     # ── Evaluation ──
 
     def _eval_probes(self, config: dict) -> dict:
         """Run evaluation probes against the current model."""
         if self.eval_engine is None:
             return self._missing_dep_error("run evaluation probes")
-        if self.current_model is None:
+        if self.current_model is None and not self._is_metadata_only_model():
             return {"error": "No model loaded"}
+        # A metadata-only model reaches the evaluator with no state dict on
+        # purpose: it returns the honest "evaluation needs a tokenizer" refusal.
         return self.eval_engine.run_probes(self.current_model, config)
 
     # ── Export ──
@@ -682,6 +997,19 @@ class Backend:
         """
         if self.model_loader is None:
             return self._missing_dep_error("export models")
+        # A quantized model has no live state dict to hand to the generic
+        # saver; its only real export path is the streaming tensor writer.
+        if self._is_metadata_only_model():
+            if str(format).lower() != "safetensors":
+                return {
+                    "error": (
+                        "A quantized model can only be exported as Safetensors. "
+                        "Choose the Safetensors format, then convert it with the "
+                        "target format's own tooling."
+                    ),
+                    "unsupported_format": True,
+                }
+            return self._tensor_export(path, "float16", verify)
         # Check the format before the model: an unsupported format is knowable
         # without a loaded model, and reporting "No model loaded" for a format
         # that could never work sends the user down the wrong path.

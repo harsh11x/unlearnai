@@ -25,6 +25,9 @@ SHARED_DIR="$DESKTOP_DIR/shared"
 REPO_ROOT="$(cd "$DESKTOP_DIR/../.." && pwd)"
 SERVER_DIR="$REPO_ROOT/server"
 OSAPPS="$SERVER_DIR/osapps"
+# electron-builder writes next to the desktop app (directories.output in
+# mac|win|linux/electron-builder.json is "../dist/<os>" relative to shared/).
+DIST_ROOT="$DESKTOP_DIR/dist"
 
 # ── Flags ──
 DO_BUILD=1
@@ -82,7 +85,7 @@ esac
 
 # ── Platform helpers ──
 build_target() { case "$1" in mac) echo "mac";; win) echo "win";; linux) echo "linux";; esac; }
-dist_dir()     { case "$1" in mac) echo "$REPO_ROOT/apps/dist/mac";; win) echo "$REPO_ROOT/apps/dist/win";; linux) echo "$REPO_ROOT/apps/dist/linux";; esac; }
+dist_dir()     { case "$1" in mac) echo "$DIST_ROOT/mac";; win) echo "$DIST_ROOT/win";; linux) echo "$DIST_ROOT/linux";; esac; }
 pattern()      { case "$1" in mac) echo "*.dmg";; win) echo "*.exe";; linux) echo "*.AppImage";; esac; }
 extra_pat()    { case "$1" in linux) echo "*.deb";; *) echo "";; esac; }
 os_dir()       { case "$1" in mac) echo mac;; win) echo windows;; linux) echo linux;; esac; }

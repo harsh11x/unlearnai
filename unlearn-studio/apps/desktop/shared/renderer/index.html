@@ -849,13 +849,40 @@ python cli.py module list --validate</div>
                   <div class="config-group">
                     <label class="config-label">METHOD</label>
                     <select id="unlearn-method" class="config-select">
-                      <option value="retain_aware">Retain-Aware Unlearning</option>
-                      <option value="gradient_forget">Gradient Forgetting Baseline</option>
-                      <option value="knowledge_distill">Knowledge Distillation</option>
+                      <option value="node_ablation">Node ablation — zero selected tensors</option>
+                      <option value="magnitude_prune">Magnitude prune — zero smallest weights</option>
+                      <option value="attenuate">Attenuate — scale selected tensors</option>
+                      <option value="noise_injection">Noise — degrade selected tensors</option>
                     </select>
                   </div>
                 </div>
                 <div class="config-note hidden" id="unlearn-quant-note"></div>
+                <div class="config-section">
+                  <div class="config-section-title">Target nodes <span class="config-count" id="unlearn-node-count">0</span></div>
+                  <p class="config-hint" id="unlearn-node-hint">
+                    Surgery edits exactly the nodes you select. Click a node in the 3D graph, or multi-select rows in Weights, then add the selection here.
+                  </p>
+                  <div class="unlearn-node-actions">
+                    <button class="btn-mini" id="btn-unlearn-use-selection" disabled>Use weight selection</button>
+                    <button class="btn-mini" id="btn-unlearn-use-3d" disabled>Use 3D node</button>
+                    <button class="btn-mini" id="btn-unlearn-clear-nodes" disabled>Clear</button>
+                  </div>
+                  <div class="unlearn-node-list" id="unlearn-node-list">
+                    <span class="unlearn-node-empty">No nodes selected</span>
+                  </div>
+                  <div class="config-group">
+                    <label class="config-label">DELETE MODE</label>
+                    <select id="unlearn-delete-mode" class="config-select">
+                      <option value="ablate">Ablate — zero weights, keep the tensor</option>
+                      <option value="remove">Remove — drop the tensor from the model</option>
+                    </select>
+                  </div>
+                  <div class="unlearn-node-actions">
+                    <button class="btn-danger-outline" id="btn-unlearn-delete" disabled>Delete selected nodes</button>
+                    <button class="btn-mini" id="btn-unlearn-restore" disabled>Restore edits</button>
+                  </div>
+                  <p class="config-hint" id="unlearn-delete-hint"></p>
+                </div>
                 <div class="config-section">
                   <div class="config-section-title">Hyperparameters</div>
                   <div class="config-group">
@@ -891,6 +918,18 @@ python cli.py module list --validate</div>
                   <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M4 2.5l8 4.5-8 4.5V2.5z" fill="currentColor"/></svg>
                   Start Unlearning
                 </button>
+
+                <div class="config-section retrain-section">
+                  <div class="config-section-title">Retrain (LoRA heal)</div>
+                  <p class="config-hint">
+                    A real gradient run against a loaded HuggingFace model directory. A single .safetensors/.gguf checkpoint has no tokenizer, so retraining is unavailable for those.
+                  </p>
+                  <div class="unlearn-node-actions">
+                    <button class="btn-secondary" id="btn-retrain-preflight">Check availability</button>
+                    <button class="btn-secondary" id="btn-retrain-start" disabled>Train LoRA</button>
+                  </div>
+                  <div class="config-note hidden" id="retrain-note"></div>
+                </div>
               </div>
             </div>
             <div class="resize-handle" data-resize="unlearn"></div>
@@ -1065,6 +1104,10 @@ python cli.py module list --validate</div>
     <div class="context-menu-item" data-action="view-properties">View Properties</div>
     <div class="context-menu-item" data-action="view-heatmap">View Heatmap</div>
     <div class="context-menu-sep"></div>
+    <div class="context-menu-item" data-action="delete-node">Ablate Node (zero weights)</div>
+    <div class="context-menu-item" data-action="remove-node">Remove from Model…</div>
+    <div class="context-menu-item" data-action="restore-node">Restore Node</div>
+    <div class="context-menu-sep"></div>
     <div class="context-menu-item" data-action="export-tensor">Export Tensor…</div>
   </div>
 
@@ -1183,18 +1226,18 @@ python cli.py module list --validate</div>
               <li><b>Open a model</b> with <kbd>⌘O</kbd>, drag a file onto the window, or open a folder of weights with <kbd>⌘⇧O</kbd>.</li>
               <li><b>Explore it</b> — the Visualization tab draws the architecture, the Weight Explorer lists every tensor, the Heatmap shows value distributions.</li>
               <li><b>Edit</b> a tensor from the Weight Explorer, then export with <kbd>⌘E</kbd> to write the changes out.</li>
-              <li><b>Unlearn</b> a capability from the Unlearn tab, which needs a trainable (Safetensors/PyTorch) model.</li>
+              <li><b>Unlearn</b> from the Unlearn tab: select the exact nodes to ablate, then run. Restore puts the originals back exactly.</li>
             </ol>
             <p class="docs-note">The Python environment is checked on every launch. If packages are missing the app offers to install them into its own private environment.</p>
           </section>
           <section class="docs-section hidden" data-docs-section="formats">
             <h3>Supported formats</h3>
             <ul>
-              <li><b>Safetensors</b> — full support, including unlearning.</li>
-              <li><b>GGUF</b> (quantized llama.cpp) — visualization, statistics, heatmaps and weight surgery; unlearning needs an export to Safetensors first.</li>
-              <li><b>PyTorch</b> (.pt/.pth/.bin/.ckpt) — full support.</li>
-              <li><b>ONNX, HDF5, NumPy, TensorFlow, CoreML, pickle, IPYNB</b> — metadata and structure where the format allows.</li>
-              <li><b>Folders</b> — a HuggingFace-style directory of shards and a config.</li>
+              <li><b>Safetensors / PyTorch</b> (.safetensors, .pt, .pth, .bin, .ckpt) — full tensor inspection, node surgery and export.</li>
+              <li><b>GGUF</b> (quantized llama.cpp) — visualization, statistics, heatmaps and real node ablation on supported quant types; export writes Safetensors.</li>
+              <li><b>ONNX, HDF5/Keras, NumPy, TensorFlow/TFLite, CoreML, pickle/joblib, Caffe</b> — metadata and tensor structure where the format allows.</li>
+              <li><b>Python source</b> (.py) — parsed statically (never executed) into classes, nn.Module layers and estimated parameter counts. Source contains no weights, so weight editing and unlearning need the checkpoint.</li>
+              <li><b>IPYNB, JSON/YAML configs, folders</b> — notebook structure, model config, or a HuggingFace-style directory of shards.</li>
             </ul>
             <p class="docs-note">Quantized models are edited in place without dequantizing the whole file, so a 500 MB GGUF opens in seconds rather than tens of minutes.</p>
           </section>
@@ -1220,9 +1263,10 @@ python cli.py module list --validate</div>
           </section>
           <section class="docs-section hidden" data-docs-section="unlearn">
             <h3>Unlearning</h3>
-            <p>Unlearning suppresses a capability while trying to leave the rest of the model intact. Choose a target, a method (Retain-Aware or Gradient Forgetting) and a strength, then run it with <kbd>⌘⇧R</kbd>.</p>
-            <p>Progress streams into the Unlearn tab; cancel at any time. With <b>Auto-save checkpoints</b> on, a checkpoint is written when the run finishes.</p>
-            <p class="docs-note">Quantized GGUF models cannot be unlearned directly — export to Safetensors first (⌘E), then reload.</p>
+            <p>Pick the exact nodes to target — click one in the 3D graph, or multi-select rows in Weights and press <b>Use weight selection</b>. Choose an operation (ablate, magnitude prune, attenuate, noise) and run it with <kbd>⌘⇧R</kbd>.</p>
+            <p><b>Delete mode</b> decides what the export contains. <b>Ablate</b> zeroes the tensors in place and keeps them, so the export has the same tensor shapes written as zeros. <b>Remove</b> drops the tensors from the model and omits them from the export, which can make a required weight disappear — the confirmation says so. <b>Restore</b> puts the exact originals back. Every result reports how many parameters changed.</p>
+            <p>This is tensor surgery on a weights-only checkpoint: no forward pass or tokenizer exists, so no gradient training happens and the step/learning-rate controls are disabled. No capability score is claimed unless it is measured.</p>
+            <p class="docs-note">Re-training a capability needs a HuggingFace model directory plus transformers and peft. The Retrain panel reports exactly which requirement is missing; it never fakes a run.</p>
           </section>
           <section class="docs-section hidden" data-docs-section="fabric">
             <h3>Capability fabric</h3>
@@ -1232,7 +1276,7 @@ python cli.py module list --validate</div>
               <li><b>Unverified</b> — a delta exists but nothing measured it. It is listed as unverified, never presented as a capability.</li>
               <li><b>Damaged</b> — the registry entry exists but its adapter file or manifest is missing on disk, so it cannot be attached.</li>
             </ul>
-            <p>Train and inspect modules from the CLI (<code>python cli.py module train</code>, <code>module list --validate</code>); the panel is read-only on purpose. A module binds to the base model and tokenizer it was fitted to — it is not portable to another architecture.</p>
+            <p>The Fabric panel itself is read-only. Modules can be trained from the CLI (<code>python cli.py module train</code>) or, for a HuggingFace directory, from the Unlearn tab's <b>Retrain (LoRA heal)</b> action. A module binds to the base model and tokenizer it was fitted to — it is not portable to another architecture, and it is listed as unverified until probes score it.</p>
           </section>
           <section class="docs-section hidden" data-docs-section="keys">
             <h3>Keyboard &amp; gestures</h3>
@@ -1250,8 +1294,10 @@ python cli.py module list --validate</div>
               <dd>Open Settings → Backend, press <b>Install / Repair Packages</b>, then <b>Restart Backend</b>. If you use a specific interpreter, set it under <b>Preferred interpreter</b>.</dd>
               <dt>Model loads but statistics are empty</dt>
               <dd>Quantized formats are read lazily; open the Weight Explorer and use <b>Load per-tensor statistics</b> for exact numbers.</dd>
-              <dt>Unlearning says the model is not trainable</dt>
-              <dd>Export to Safetensors (⌘E) and reload the exported file.</dd>
+              <dt>Unlearning refuses to start</dt>
+              <dd>Select the target nodes in the 3D graph or Weight Explorer first. The backend will not guess which tensors a capability lives in; it lists candidate names when nothing is selected.</dd>
+              <dt>Retraining is unavailable</dt>
+              <dd>It needs a HuggingFace <i>directory</i> with a tokenizer, plus the <code>transformers</code> and <code>peft</code> packages. Press <b>Check availability</b> in the Retrain panel for the exact missing item.</dd>
               <dt>The 3D view is slow</dt>
               <dd>Settings → Visualization: lower the animation speed or turn off connection lines. The engine also degrades quality automatically if the frame rate drops.</dd>
             </dl>

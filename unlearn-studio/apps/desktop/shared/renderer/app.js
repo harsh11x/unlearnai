@@ -954,6 +954,12 @@ const state = {
   },
   settingsPath: null,
   unlearnMethod: "retain_aware",
+  // Nodes queued for the next unlearn surgery. Explicit selection only: the
+  // backend refuses to guess which tensors a capability lives in.
+  unlearnNodes: [],
+  unlearnNodeSource: "",
+  retrainReady: false,
+  retrainPollTimer: null,
   // Edit history for the Weight Explorer / surgery edits (Edit ▸ Undo/Redo).
   undoStack: [],
   redoStack: [],
@@ -1456,7 +1462,7 @@ function switchTab(name) {
   if (panel) panel.classList.add("active");
   if (name === "heatmap" && state.model) renderHeatmap();
   if (name === "visualization" && state.model) renderModelCanvas();
-  if (name === "unlearn") { renderUnlearnCanvas(); updateUnlearnModeNote(); }
+  if (name === "unlearn") { renderUnlearnCanvas(); updateUnlearnModeNote(); renderUnlearnNodes(); }
   if (name === "fabric") loadFabric();
 }
 
@@ -3141,7 +3147,7 @@ function initContextMenu() {
     };
 
     menu.querySelectorAll(".context-menu-item").forEach((item) => {
-      const needsTensor = ["view-heatmap", "view-properties", "export-tensor", "copy-name"].includes(item.dataset.action);
+      const needsTensor = ["view-heatmap", "view-properties", "export-tensor", "copy-name", "delete-node", "remove-node", "restore-node"].includes(item.dataset.action);
       const disabled = needsTensor && !tensorName;
       item.classList.toggle("disabled", disabled);
       item.title = disabled ? "Right-click a specific weight" : "";
@@ -3218,6 +3224,39 @@ async function handleContextAction(action, target) {
     case "export-tensor":
       await exportSingleTensor(name);
       break;
+    case "delete-node": {
+      // Ablate: zero in place. The tensor stays in the model and is written to
+      // the export as zeros, so tensor shapes (and loadability) are preserved.
+      const res = await API.rpc("node_delete", { names: [name], mode: "ablate" });
+      if (res.error) { toast(res.error, "error", 5000); return; }
+      log(res.message, "warning");
+      toast(`${name} ablated (zeroed) — written as zeros on export; Restore puts it back`, "warning", 4500);
+      await refreshAfterNodeSurgery();
+      break;
+    }
+    case "remove-node": {
+      const ok = await confirmDialog({
+        title: `Remove ${name} from the model?`,
+        body: `The tensor is dropped from the loaded model and omitted from the next export, so the file will have one fewer tensor. \n\nRestore brings the exact original weights back. Removing a required weight can make the exported checkpoint unloadable.`,
+        confirm: "Remove tensor",
+        danger: true,
+      });
+      if (!ok) break;
+      const res = await API.rpc("node_delete", { names: [name], mode: "remove" });
+      if (res.error) { toast(res.error, "error", 5000); return; }
+      log(res.message, "warning");
+      toast(`${name} removed — omitted from the next export; Restore puts it back`, "warning", 4500);
+      await refreshAfterNodeSurgery();
+      break;
+    }
+    case "restore-node": {
+      const res = await API.rpc("node_restore", { names: [name] });
+      if (res.error) { toast(res.error, "error", 5000); return; }
+      log(res.message, "success");
+      toast(res.message, "success", 3000);
+      await refreshAfterNodeSurgery();
+      break;
+    }
     default:
       log(`Unhandled context action: ${action}`, "warning");
   }
@@ -3384,6 +3423,9 @@ function updateSelectionCount() {
   if (paste) paste.classList.toggle("disabled", !state.clipboardEdit);
   const copy = document.querySelector('.dropdown-item[data-action="copy"]');
   if (copy) copy.classList.toggle("disabled", n === 0 && !state.selectedTensor);
+  if (typeof renderUnlearnNodes === "function" && document.getElementById("unlearn-node-list")) {
+    renderUnlearnNodes();
+  }
 }
 
 // ══════════════════════════════════════════
@@ -4043,6 +4085,11 @@ async function loadModel(filePath, fileName, fileSize, isDirectory = false, opts
     }
 
     state.model = { path: filePath, name: fileName, size: fileSize, metadata: result };
+    // A tensor selected in the previous model does not exist here. Keeping it
+    // made the new load immediately request stats for the old name (and, for a
+    // .py definition, overwrote the definition card with a not-found error).
+    state.selectedTensor = null;
+    state.multiSelectedTensors = [];
 
     // Prefer structure that shipped with the load response. GGUF has no live
     // tensors, so the RPCs below would fail and the canvas would stay empty.
@@ -4096,6 +4143,8 @@ async function loadModel(filePath, fileName, fileSize, isDirectory = false, opts
     updateModelTree();
     updateWeightExplorer();
     updateUnlearnButton();
+    if (result.format === "python") showPythonDefinition(result);
+    else resetPropertiesPanel();
     overlay.classList.add("hidden");
     renderModelCanvas();
 
@@ -4740,6 +4789,9 @@ function pendingEditsIndex() {
   return {
     edited: pending.edited || {},
     deleted: new Set(pending.deleted || []),
+    // Ablated tensors are still in the model and still exported (as zeros).
+    ablated: new Set(pending.ablated || []),
+    raw: pending,
   };
 }
 
@@ -4989,6 +5041,18 @@ function applyHeatmapZoom() {
 function updateWeightExplorer() {
   const select = document.getElementById("weight-layer-select");
   populateLayerSelect(select, weightTensorCounts());
+  // A .py definition has modules and parameter estimates but no weights on
+  // disk, so a tensor list would be empty by definition. Say that instead of
+  // asking the user to select a layer that can never produce rows.
+  if (state.model?.metadata?.format === "python") {
+    const body = document.getElementById("weight-explorer-body");
+    if (body) {
+      body.innerHTML = '<div class="empty-state"><p class="empty-title">Definition only — no tensors</p><p class="empty-desc">This file is Python source. Load the matching .safetensors/.pt checkpoint to edit weights.</p></div>';
+    }
+    const summary = document.getElementById("weight-summary");
+    if (summary) summary.innerHTML = `<span class="we-summary-item">source definition</span><span class="we-summary-item">${state.layers.length} module${state.layers.length === 1 ? "" : "s"}</span><span class="we-summary-item subtle">0 tensors</span>`;
+    return;
+  }
   if (state.layers.length > 0) renderWeightList(state.layers[0].name);
 }
 
@@ -5029,10 +5093,90 @@ async function renderWeightList(layerName) {
 // Quantized (GGUF) models are fully supported: the backend dequantizes on
 // demand, so the numbers here are the real weights, not placeholders.
 
+// A .py file has no tensors, but it does have real structure. Render the
+// parsed definition in Properties and offer to open the source in the OS
+// editor — editing the file is the meaningful action for a definition.
+function showPythonDefinition(meta) {
+  const host = document.getElementById("properties-body");
+  if (!host) return;
+  const classes = Array.isArray(meta.classes) ? meta.classes : [];
+  const layers = Array.isArray(meta.layers) ? meta.layers : [];
+  const functions = Array.isArray(meta.functions) ? meta.functions : [];
+  const params = Number(meta.total_params) || 0;
+  const clsRows = classes.map((c) => `
+    <div class="py-def-cls">
+      <div class="py-def-cls-name">${escapeHtml(c.name)}${c.bases?.length ? `<span class="py-def-bases">(${escapeHtml(c.bases.join(", "))})</span>` : ""}</div>
+      <div class="py-def-cls-meta">${c.layer_count} layer(s) · line ${c.line}</div>
+    </div>`).join("");
+  const layerRows = layers.slice(0, 40).map((l) => `
+    <div class="prop-row">
+      <span class="prop-key mono">${escapeHtml(l.name)}</span>
+      <span class="prop-val">${escapeHtml(l.kind)}${l.param_count ? ` · ${formatParams(l.param_count)}` : ""}</span>
+    </div>`).join("");
+  host.innerHTML = `
+    <div class="prop-group">
+      <div class="prop-group-title">PYTHON MODEL DEFINITION</div>
+      <div class="prop-row"><span class="prop-key">File</span><span class="prop-val wrap mono">${escapeHtml(meta.filename || "")}</span></div>
+      <div class="prop-row"><span class="prop-key">Architecture</span><span class="prop-val">${escapeHtml(meta.architecture || "—")}</span></div>
+      <div class="prop-row"><span class="prop-key">Estimated params</span><span class="prop-val">${params ? formatParams(params) : "—"}</span></div>
+      <div class="prop-row"><span class="prop-key">Classes / functions</span><span class="prop-val">${classes.length} / ${functions.length}</span></div>
+      <div class="prop-note">Parsed statically with <span class="mono">ast</span> — the file was never imported or executed. Parameter counts are estimates from literal constructor arguments.</div>
+      <button class="btn-secondary py-def-open" onclick="openModelSource()">Open source in editor</button>
+      <div class="prop-note subtle">Source files contain no weights. To edit or unlearn weights, load the saved .safetensors/.pt checkpoint.</div>
+    </div>
+    ${clsRows ? `<div class="prop-group"><div class="prop-group-title">CLASSES</div>${clsRows}</div>` : ""}
+    ${layerRows ? `<div class="prop-group"><div class="prop-group-title">LAYERS (${layers.length})</div>${layerRows}</div>` : ""}`;
+}
+
+function resetPropertiesPanel() {
+  const host = document.getElementById("properties-body");
+  if (!host) return;
+  host.innerHTML = `
+    <div class="prop-group">
+      <div class="prop-group-title">TENSOR</div>
+      <div class="prop-note">Select a node to inspect its shape, statistics, heatmap and edit controls.</div>
+    </div>`;
+}
+
+async function openModelSource() {
+  const file = state.model?.path;
+  if (!file) return;
+  if (!window.electronAPI?.openInEditor) {
+    toast("The editor bridge is unavailable in this build", "error", 5000);
+    return;
+  }
+  const res = await window.electronAPI.openInEditor(file);
+  if (res && res.ok) {
+    log(`Opened ${file} in the system editor`, "info");
+    toast("Opened the source in your default editor", "info", 3000);
+  } else {
+    toast(res?.error || "Could not open the source file", "error", 5000);
+  }
+}
+
 async function selectTensor(name) {
   state.selectedTensor = name;
+  // Selecting a weight is the usual first step of queueing a surgery target;
+  // keep the Unlearn panel's "Use weight selection" button in step with it.
+  if (typeof renderUnlearnNodes === "function") renderUnlearnNodes();
   const propsBody = document.getElementById("properties-body");
   if (!propsBody) return;
+
+  // A removed tensor is no longer in the live state dict, so weight_stats would
+  // return an error. Show what happened and offer the exact undo instead.
+  if (pendingEditsIndex().deleted.has(name)) {
+    propsBody.innerHTML = `
+      <div class="prop-group">
+        <div class="prop-group-title">TENSOR</div>
+        <div class="prop-row"><span class="prop-key mono wrap">${escapeHtml(name)}</span></div>
+        <div class="prop-note danger">Removed from the loaded model — this tensor is omitted from the next export.</div>
+        <div class="surgery-row surgery-row-tight">
+          <button class="surgery-btn" onclick="restoreTensorDeletion('${jsStr(name)}')">Restore to model</button>
+        </div>
+        <div class="prop-note subtle">Restore puts the exact original weights back and includes the tensor in the export again.</div>
+      </div>`;
+    return;
+  }
 
   propsBody.innerHTML = `
     <div class="prop-group">
@@ -5163,7 +5307,7 @@ async function selectTensor(name) {
             <button class="surgery-btn danger" onclick="applyTensorEdit('${jsStr(name)}','randomize',{std:0.02,seed:7})">Re-initialise</button>
           </div>
           <div class="surgery-row surgery-row-tight">
-            <button class="surgery-btn danger" onclick="deleteTensor('${jsStr(name)}')">Delete node</button>
+            <button class="surgery-btn danger" onclick="deleteTensor('${jsStr(name)}')">Remove from model</button>
             <button class="surgery-btn" onclick="restoreTensor('${jsStr(name)}')">Revert</button>
           </div>
         </div>
@@ -5172,7 +5316,7 @@ async function selectTensor(name) {
           <button class="surgery-btn primary" onclick="exportModelWithEdits()">Export changes…</button>
         </div>
 
-        <div class="prop-note subtle">Delete removes the tensor from the exported model. Revert undoes every pending change. Export writes a trainable Safetensors file with your edits baked in.</div>
+        <div class="prop-note subtle">Zero out ablates the tensor but keeps it (written as zeros); Remove from model drops it from the export entirely. Revert undoes every pending change. Export writes a trainable Safetensors file with your edits baked in.</div>
       </div>` : `
       <div class="prop-group">
         <div class="prop-group-title">WEIGHT SURGERY</div>
@@ -5323,8 +5467,13 @@ async function deleteTensor(name) {
     if (res.error) { toast(res.error, "error", 5000); return; }
     log(res.message, "warning");
     toast(res.message, "warning", 3500);
-    await selectTensor(name);
-    syncUnlearnMarks3D();
+    // The tensor is no longer in the loaded model, so its stats would come
+    // back as an error. Clear the selection and refresh the list instead.
+    if (res.deleted) {
+      state.selectedTensor = null;
+      resetPropertiesPanel();
+    }
+    await refreshAfterNodeSurgery();
   } catch (e) {
     toast(`Delete failed: ${e.message}`, "error", 5000);
   }
@@ -5335,6 +5484,10 @@ async function restoreTensorDeletion(name) {
     const res = await API.rpc("tensor_delete", { tensor_name: name, deleted: false });
     if (res.error) { toast(res.error, "error", 5000); return; }
     toast(res.message, "success", 2500);
+    // The pending log changed, so the inspector must not keep showing the
+    // "removed" panel from the stale capability cache.
+    state.tensorCapabilities = null;
+    await refreshTensorCapabilities();
     await selectTensor(name);
     syncUnlearnMarks3D();
   } catch (e) {
@@ -5347,6 +5500,8 @@ async function restoreTensor(name) {
     const res = await API.rpc("tensor_edit", { tensor_name: name, op: "restore" });
     if (res.error) { toast(res.error, "error", 5000); return; }
     toast("Changes reverted", "success", 2500);
+    state.tensorCapabilities = null;
+    await refreshTensorCapabilities();
     await selectTensor(name);
     syncUnlearnMarks3D();
   } catch (e) {
@@ -5435,7 +5590,15 @@ function initUnlearnPanel() {
   // the user's choice back out).
   const methodSel = document.getElementById("unlearn-method");
   if (methodSel) {
-    if (state.settings.defaultMethod) methodSel.value = state.settings.defaultMethod;
+    // The select now lists the real tensor operations. Older preferences stored
+    // gradient method names that no longer exist, so only apply a value the
+    // list can actually represent.
+    const preferred = state.settings.defaultMethod;
+    if (preferred && [...methodSel.options].some((o) => o.value === preferred)) {
+      methodSel.value = preferred;
+    } else {
+      methodSel.value = "node_ablation";
+    }
     methodSel.addEventListener("change", () => {
       state.unlearnMethod = methodSel.value;
     });
@@ -5446,12 +5609,379 @@ function initUnlearnPanel() {
   batchSlider?.addEventListener("input", () => (batchVal.textContent = batchSlider.value));
 
   document.getElementById("btn-start-unlearn")?.addEventListener("click", startUnlearn);
+
+  // ── Node targets ──
+  document.getElementById("btn-unlearn-use-selection")?.addEventListener("click", () => {
+    const names = selectedTensors();
+    if (!names.length && state.selectedTensor) names.push(state.selectedTensor);
+    if (!names.length) {
+      toast("Select a weight first (⌘/Ctrl-click or Shift-click for several)", "warning", 3500);
+      return;
+    }
+    addUnlearnNodes(names, "weight selection");
+  });
+  document.getElementById("btn-unlearn-use-3d")?.addEventListener("click", () => {
+    const node = state.nn3d?.state?.nodes?.find((n) => n.id === state.selectedNode3d);
+    if (!node) {
+      toast("Click a node in the 3D view first", "warning", 3000);
+      return;
+    }
+    addUnlearnNodes([node.name], "3D node");
+  });
+  document.getElementById("btn-unlearn-clear-nodes")?.addEventListener("click", () => {
+    state.unlearnNodes = [];
+    state.unlearnNodeSource = "";
+    renderUnlearnNodes();
+  });
+  document.getElementById("btn-unlearn-delete")?.addEventListener("click", deleteUnlearnNodes);
+  document.getElementById("btn-unlearn-restore")?.addEventListener("click", restoreUnlearnNodes);
+  document.getElementById("unlearn-delete-mode")?.addEventListener("change", () => {
+    renderUnlearnNodes();
+    log(`Delete mode: ${currentDeleteMode() === "remove" ? "remove from model" : "ablate (zero, keep tensor)"}`, "info");
+  });
+  document.getElementById("unlearn-target")?.addEventListener("change", () => renderUnlearnNodes());
+
+  // Removing a chip is delegated so freshly rendered chips work without
+  // rebinding, and so the × never re-triggers the chip's own click.
+  document.getElementById("unlearn-node-list")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-remove-node]");
+    if (!btn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    state.unlearnNodes = state.unlearnNodes.filter((n) => n !== btn.dataset.removeNode);
+    renderUnlearnNodes();
+  });
+
+  // ── Retraining ──
+  document.getElementById("btn-retrain-preflight")?.addEventListener("click", () => retrainPreflight(true));
+  document.getElementById("btn-retrain-start")?.addEventListener("click", startRetrain);
+
+  renderUnlearnNodes();
+}
+
+// ── Retrain (LoRA heal) ──
+// This is a genuine gradient run through the repository's trainer. It can only
+// start for a HuggingFace directory with a tokenizer and with transformers +
+// peft installed; otherwise it reports the blockers and stays disabled.
+async function retrainPreflight(showToast = false) {
+  const capability = document.getElementById("unlearn-target")?.value || "python";
+  const note = document.getElementById("retrain-note");
+  const start = document.getElementById("btn-retrain-start");
+  if (note) {
+    note.classList.remove("hidden");
+    note.textContent = "Checking the retrain requirements…";
+  }
+  try {
+    const pre = await API.rpc("retrain_preflight", { capability });
+    state.retrainReady = Boolean(pre && pre.ready);
+    if (start) start.disabled = !state.retrainReady;
+    if (note) {
+      if (state.retrainReady) {
+        note.className = "config-note";
+        note.textContent = `Ready: ${pre.example_count} training example(s) and ${pre.retain_count} protected example(s) for “${capability}” against ${pre.base_model}. Training writes a LoRA module to storage/modules and is reported unverified until scored.`;
+      } else {
+        note.className = "config-note";
+        const blockers = Array.isArray(pre?.blockers) ? pre.blockers : [pre?.error || "Preflight failed."];
+        note.innerHTML = `<b>Retraining unavailable</b><ul class="retrain-blockers">${blockers.map((b) => `<li>${escapeHtml(b)}</li>`).join("")}</ul>`
+          + (pre?.install_command ? `<button class="btn-mini" id="btn-retrain-copy-install">Copy install command</button>` : "");
+        const copy = document.getElementById("btn-retrain-copy-install");
+        if (copy) copy.addEventListener("click", () => copyToClipboard(pre.install_command, "Copied install command"));
+      }
+    }
+    if (showToast) {
+      toast(state.retrainReady ? "Retraining is available" : "Retraining is blocked — see the panel",
+        state.retrainReady ? "success" : "warning", 4000);
+    }
+    return pre;
+  } catch (e) {
+    state.retrainReady = false;
+    if (start) start.disabled = true;
+    if (note) { note.classList.remove("hidden"); note.textContent = `Preflight failed: ${e.message}`; }
+    return null;
+  }
+}
+
+async function startRetrain() {
+  if (state.retrainPollTimer) { clearInterval(state.retrainPollTimer); state.retrainPollTimer = null; }
+  const capability = document.getElementById("unlearn-target")?.value || "python";
+  const note = document.getElementById("retrain-note");
+  const btn = document.getElementById("btn-retrain-start");
+
+  if (!state.retrainReady) {
+    const pre = await retrainPreflight(false);
+    if (!state.retrainReady) {
+      log("Retraining blocked: " + ((pre && pre.blockers) || []).join("; "), "error");
+      return;
+    }
+  }
+
+  if (btn) { btn.disabled = true; btn.textContent = "Starting…"; }
+  log(`Starting LoRA retrain for “${capability}”…`, "info");
+  try {
+    const res = await API.rpc("retrain_start", {
+      capability,
+      num_steps: 60,
+      batch_size: 2,
+      learning_rate: 2e-4,
+      lora_r: 8,
+      retain_weight: 1.0,
+    });
+    if (res.error) {
+      log(`Retrain failed to start: ${res.error}`, "error");
+      toast(res.error, "error", 7000);
+      if (Array.isArray(res.blockers) && res.blockers.length) log(res.blockers.join("; "), "warning");
+      if (btn) { btn.disabled = false; btn.textContent = "Train LoRA"; }
+      return;
+    }
+    state.retrainJobId = res.job_id;
+    if (note) {
+      note.className = "config-note";
+      note.textContent = `Training LoRA — ${res.preflight?.example_count || 0} example(s), 60 steps. This is a real gradient run and can take a while.`;
+    }
+    if (btn) btn.textContent = "Training…";
+    state.retrainPollTimer = setInterval(() => pollRetrain(res.job_id), 600);
+  } catch (e) {
+    if (btn) { btn.disabled = false; btn.textContent = "Train LoRA"; }
+    toast(`Retrain failed to start: ${e.message}`, "error", 6000);
+  }
+}
+
+async function pollRetrain(jobId) {
+  const btn = document.getElementById("btn-retrain-start");
+  const note = document.getElementById("retrain-note");
+  try {
+    const job = await API.rpc("retrain_progress", { job_id: jobId });
+    if (job.error) return;
+    if (note && job.status === "running") {
+      const loss = job.metrics?.total_loss?.slice(-1)[0];
+      note.textContent = `Training ${job.current_step || 0}/${job.total_steps || 0} steps (${Math.round(job.progress || 0)}%)`
+        + (Number.isFinite(loss) ? ` · loss ${Number(loss).toFixed(4)}` : "")
+        + (job.elapsed ? ` · ${job.elapsed}s` : "");
+    }
+    if (job.status === "completed" || job.status === "failed") {
+      clearInterval(state.retrainPollTimer);
+      state.retrainPollTimer = null;
+      state.retrainJobId = null;
+      if (btn) { btn.disabled = false; btn.textContent = "Train LoRA"; }
+      state.retrainReady = false;
+      if (job.status === "completed") {
+        log(job.message || "LoRA training completed.", "success");
+        toast("LoRA trained and saved to storage/modules", "success", 7000);
+        if (note) {
+          note.className = "config-note";
+          note.textContent = job.message || "Training finished.";
+        }
+      } else {
+        log(`Retrain failed: ${job.error || "unknown"}`, "error");
+        if (job.traceback) log(job.traceback, "error");
+        if (note) { note.className = "config-note"; note.textContent = `Retrain failed: ${job.error || "unknown"}`; }
+        toast("Retrain failed — see the activity log", "error", 7000);
+      }
+    }
+  } catch (e) { /* polling is best-effort; the panel keeps the last state */ }
+}
+
+// ── Unlearn node targets ──
+
+function unlearnNodeList() {
+  return Array.isArray(state.unlearnNodes) ? state.unlearnNodes : [];
+}
+
+function unlearnTargetMatches() {
+  const target = String(document.getElementById("unlearn-target")?.value || "").trim().toLowerCase();
+  if (!target) return [];
+  return (state.tensors || [])
+    .filter((t) => String(t.name || "").toLowerCase().includes(target))
+    .map((t) => t.name);
+}
+
+function addUnlearnNodes(names, source) {
+  const valid = new Set((state.tensors || []).map((t) => t.name));
+  const next = unlearnNodeList().slice();
+  let added = 0;
+  for (const name of names || []) {
+    if (!name || next.includes(name)) continue;
+    if (valid.size && !valid.has(name)) continue;
+    next.push(name);
+    added++;
+  }
+  state.unlearnNodes = next;
+  state.unlearnNodeSource = source || state.unlearnNodeSource;
+  renderUnlearnNodes();
+  if (added) log(`Added ${added} node(s) from ${source} — ${next.length} queued`, "info");
+  else toast("Those nodes are already queued", "info", 2000);
+}
+
+// "ablate" zeroes and keeps the tensor in the export; "remove" drops it.
+// The backend enforces the same split, so the confirmation can state exactly
+// what the exported file will contain.
+function currentDeleteMode() {
+  return document.getElementById("unlearn-delete-mode")?.value === "remove" ? "remove" : "ablate";
+}
+
+function renderUnlearnNodes() {
+  const nodes = unlearnNodeList();
+  const count = document.getElementById("unlearn-node-count");
+  if (count) count.textContent = String(nodes.length);
+
+  const list = document.getElementById("unlearn-node-list");
+  if (list) {
+    const pending = pendingEditsIndex();
+    list.innerHTML = nodes.length
+      ? nodes.map((name) => {
+          const deleted = pending.deleted.has(name);
+          // GGUF keeps its state in the quantized editor, which has no separate
+          // `ablated` list — a "zeroed (ablated)" edit label is the signal.
+          const labels = (pending.edited && pending.edited[name]) || [];
+          const ablated = !deleted && (pending.ablated.has(name) || labels.some((l) => /ablat|^zeroed/i.test(String(l).trim())));
+          const stateClass = deleted ? " deleted" : (ablated ? " ablated" : "");
+          return `<span class="unlearn-node-chip${stateClass}" title="${escapeHtml(name)}">
+            <span class="unlearn-node-name">${escapeHtml(name)}</span>
+            <button class="unlearn-node-x" data-remove-node="${escapeHtml(name)}" title="Remove from queue" aria-label="Remove ${escapeHtml(name)}">×</button>
+          </span>`;
+        }).join("")
+      : '<span class="unlearn-node-empty">No nodes selected</span>';
+  }
+
+  const hasModel = Boolean(state.model);
+  const useSel = document.getElementById("btn-unlearn-use-selection");
+  if (useSel) useSel.disabled = !hasModel || (!selectedTensors().length && !state.selectedTensor);
+  const use3d = document.getElementById("btn-unlearn-use-3d");
+  if (use3d) use3d.disabled = !hasModel || !(state.selectedNode3d >= 0);
+  const clear = document.getElementById("btn-unlearn-clear-nodes");
+  if (clear) clear.disabled = nodes.length === 0;
+  const mode = currentDeleteMode();
+  const del = document.getElementById("btn-unlearn-delete");
+  if (del) {
+    del.disabled = !hasModel || nodes.length === 0;
+    del.textContent = mode === "remove"
+      ? (nodes.length ? `Remove ${nodes.length} node${nodes.length === 1 ? "" : "s"}` : "Remove selected nodes")
+      : (nodes.length ? `Ablate ${nodes.length} node${nodes.length === 1 ? "" : "s"}` : "Ablate selected nodes");
+  }
+  const restore = document.getElementById("btn-unlearn-restore");
+  if (restore) restore.disabled = !hasModel;
+
+  const hint = document.getElementById("unlearn-node-hint");
+  if (hint) {
+    if (!hasModel) {
+      hint.textContent = "Open a model to choose nodes.";
+    } else if (nodes.length) {
+      hint.textContent = `${nodes.length} node(s) queued from ${state.unlearnNodeSource || "manual selection"}. Start uses exactly these tensors.`;
+    } else {
+      const matches = unlearnTargetMatches();
+      const target = document.getElementById("unlearn-target")?.value;
+      hint.textContent = target
+        ? (matches.length
+            ? `${matches.length} tensor name(s) contain “${target}”. Start will use them if you queue nothing, but selecting nodes explicitly is safer.`
+            : `No tensor names contain “${target}”. Choose nodes explicitly — the backend will not guess.`)
+        : "Click a node in the 3D graph, or multi-select rows in Weights, then add the selection here.";
+    }
+  }
+
+  const pending = pendingEditsIndex();
+  const deleteHint = document.getElementById("unlearn-delete-hint");
+  if (deleteHint) {
+    const removedN = pending.deleted.size;
+    const ablatedN = pending.ablated.size;
+    if (mode === "remove") {
+      deleteHint.textContent =
+        "Remove drops the selected tensors from the loaded model and omits them from the next export, so the file has fewer tensors. "
+        + "A required weight removed can make the checkpoint unloadable. Restore puts the exact originals back."
+        + (removedN ? ` ${removedN} node(s) are currently removed.` : "");
+    } else {
+      deleteHint.textContent =
+        "Ablate zeroes the selected tensors in place and keeps them in the export as zeros, so tensor shapes stay intact. "
+        + "This is tensor surgery, not a measured capability removal. Restore puts the exact originals back."
+        + (ablatedN ? ` ${ablatedN} node(s) are currently ablated.` : "")
+        + (removedN ? ` ${removedN} node(s) are currently removed.` : "");
+    }
+  }
+}
+
+function totalParamsOf(names) {
+  const byName = new Map((state.tensors || []).map((t) => [t.name, t.param_count || 0]));
+  return (names || []).reduce((sum, name) => sum + (byName.get(name) || 0), 0);
+}
+
+async function deleteUnlearnNodes() {
+  const nodes = unlearnNodeList();
+  if (!nodes.length) { toast("Select at least one node first", "warning", 3000); return; }
+  if (!state.model) { toast("No model loaded", "warning", 3000); return; }
+
+  const params = totalParamsOf(nodes);
+  const shown = nodes.slice(0, 5).join("\n");
+  const more = nodes.length > 5 ? `\n…and ${nodes.length - 5} more` : "";
+  const mode = currentDeleteMode();
+  const remove = mode === "remove";
+  const countText = `${nodes.length} node${nodes.length === 1 ? "" : "s"}`;
+  const paramsText = params
+    ? `${formatParams(params)} parameters`
+    : "The selected tensors";
+  const consequence = remove
+    ? `${paramsText} will be dropped from the loaded model and omitted from the next export, so the exported file has ${nodes.length} fewer tensor(s). Removing a required weight can make the checkpoint unloadable. Restore brings the exact originals back.`
+    : `${paramsText} will be zeroed in place and written to the next export as zeros, so tensor shapes and the tensor count stay unchanged. This is tensor surgery, not a measured capability removal. Restore brings the exact originals back.`;
+  const ok = await confirmDialog({
+    title: remove ? `Remove ${countText} from the model?` : `Ablate ${countText}?`,
+    body: `${shown}${more}\n\n${consequence}`,
+    confirm: remove ? "Remove nodes" : "Ablate nodes",
+    danger: true,
+  });
+  if (!ok) return;
+
+  log(`${remove ? "Removing" : "Ablating"} ${nodes.length} node(s)…`, "info");
+  try {
+    const res = await API.rpc("node_delete", { names: nodes, mode });
+    if (res.error) {
+      log(`Delete failed: ${res.error}`, "error");
+      toast(res.error, "error", 7000);
+      return;
+    }
+    log(res.message, "warning");
+    toast(remove
+      ? `${res.delete_count} node(s) removed — omitted from the next export; Restore undoes this`
+      : `${res.delete_count} node(s) ablated — exported as zeros; Restore undoes this`, "warning", 5000);
+    if (Array.isArray(res.failures) && res.failures.length) {
+      log(`Not deleted: ${res.failures.join("; ")}`, "warning");
+    }
+    await refreshAfterNodeSurgery();
+  } catch (e) {
+    toast(`Delete failed: ${e.message}`, "error", 6000);
+  }
+}
+
+async function restoreUnlearnNodes() {
+  const nodes = unlearnNodeList();
+  const scope = nodes.length ? `${nodes.length} selected node(s)` : "every edited node";
+  log(`Restoring ${scope}…`, "info");
+  try {
+    const res = await API.rpc("node_restore", { names: nodes.length ? nodes : null });
+    if (res.error) { toast(res.error, "error", 6000); log(`Restore failed: ${res.error}`, "error"); return; }
+    log(res.message, "success");
+    toast(res.message, "success", 4000);
+    await refreshAfterNodeSurgery();
+  } catch (e) {
+    toast(`Restore failed: ${e.message}`, "error", 6000);
+  }
+}
+
+async function refreshAfterNodeSurgery() {
+  state.tensorCapabilities = null;
+  await refreshTensorCapabilities();
+  renderUnlearnNodes();
+  if (state.selectedTensor) await selectTensor(state.selectedTensor);
+  if (state.model) updateModelTree();
+  renderWeightList(currentWeightLayer());
+  if (state.viewMode === "3d") syncUnlearnMarks3D();
+  if (state.viewMode === "2d") renderModelCanvas();
+  updateExportSummary();
 }
 
 function updateUnlearnButton() {
   const btn = document.getElementById("btn-start-unlearn");
-  if (btn) btn.disabled = !state.model || !state.backendReady;
+  const definitionOnly = state.model?.metadata?.format === "python";
+  if (btn) btn.disabled = !state.model || !state.backendReady || definitionOnly;
   updateUnlearnModeNote();
+  renderUnlearnNodes();
 }
 
 // A quantized GGUF has no autograd graph, so "training" it is not possible.
@@ -5460,11 +5990,32 @@ function updateUnlearnButton() {
 // that can never happen.
 function updateUnlearnModeNote() {
   const note = document.getElementById("unlearn-quant-note");
+  const gradientIds = ["unlearn-steps", "unlearn-lr", "unlearn-retain", "unlearn-batch"];
+  const definitionOnly = state.model?.metadata?.format === "python";
+
+  // A weights-only checkpoint has no autograd graph, so no gradient training
+  // can run here. Say that plainly and disable the controls that would imply
+  // otherwise, instead of animating a fake loss curve.
+  gradientIds.forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.disabled = true;
+      el.setAttribute("aria-disabled", "true");
+    }
+  });
+
   if (!note) return;
+  if (!state.model) { note.classList.add("hidden"); note.textContent = ""; return; }
+  if (definitionOnly) {
+    note.textContent = "This .py file is a model definition, not a checkpoint. It contains no numeric weights, so unlearning and weight editing need the saved .safetensors/.pt file.";
+    note.classList.remove("hidden");
+    return;
+  }
   const quantized = !!state.modelSummary?.quantized;
-  if (!quantized) { note.classList.add("hidden"); note.textContent = ""; return; }
-  const quant = state.modelSummary?.quantization ? String(state.modelSummary.quantization).toUpperCase() : "quantized";
-  note.textContent = `This model is ${quant} (GGUF), so unlearning runs as precise weight surgery on the targeted nodes instead of gradient training — steps and learning rate do not apply. Review the changed nodes in Properties, then export to Safetensors to fine-tune the result.`;
+  const quant = state.modelSummary?.quantization ? ` (${String(state.modelSummary.quantization).toUpperCase()})` : "";
+  note.textContent = quantized
+    ? `This model is quantized${quant}. Unlearning runs as exact tensor surgery on the selected nodes — no gradient training occurs, so steps, learning rate, retain weight and batch size are disabled. Undo restores the original weights exactly; Export writes the edited checkpoint.`
+    : "This checkpoint was loaded as weights only, so unlearning runs as exact tensor surgery on the selected nodes. No gradient training occurs here, so steps, learning rate, retain weight and batch size are disabled. Undo restores the originals exactly; Export writes the edited weights.";
   note.classList.remove("hidden");
 }
 
@@ -5473,18 +6024,40 @@ async function startUnlearn() {
   const target = document.getElementById("unlearn-target")?.value;
   if (!target) { log("Select a target capability first", "error"); return; }
 
+  // Only explicit nodes are trusted. A name match is a visible, documented
+  // fallback; if neither exists the backend refuses and explains why.
+  const nodes = unlearnNodeList().slice();
+  if (!nodes.length) {
+    const matches = unlearnTargetMatches();
+    if (!matches.length) {
+      const msg = `No tensor names contain “${target}”. Select the nodes to ablate first — the backend will not edit arbitrary weights.`;
+      log(msg, "error");
+      toast("Select target nodes first (3D graph or Weights list)", "error", 6000);
+      switchTab("weights");
+      return;
+    }
+    toast(`No explicit selection — using ${matches.length} tensor name match(es)`, "warning", 5000);
+    log(`No explicit nodes; falling back to ${matches.length} name match(es) for “${target}”`, "warning");
+  }
+
   const config = {
     target,
-    method: document.getElementById("unlearn-method")?.value,
+    nodes,
+    method: document.getElementById("unlearn-method")?.value || "node_ablation",
     num_steps: parseInt(document.getElementById("unlearn-steps")?.value || "200"),
     learning_rate: Math.pow(10, parseFloat(document.getElementById("unlearn-lr")?.value || "-5")),
     retain_weight: parseFloat(document.getElementById("unlearn-retain")?.value || "2.0"),
   };
 
-  log(`Starting unlearning: target=${target}, method=${config.method}, steps=${config.num_steps}`, "info");
+  log(`Starting unlearning: target=${target}, method=${config.method}, nodes=${nodes.length || "(name match)"}`, "info");
   try {
     const result = await API.rpc("unlearn_start", { config });
-    if (result.error) { log(`Error: ${result.error}`, "error"); return; }
+    if (result.error) {
+      log(`Error: ${result.error}`, "error");
+      toast(result.error.split(". ")[0], "error", 7000);
+      if (result.needs_nodes) switchTab("weights");
+      return;
+    }
     state.currentJobId = result.job_id;
     log(`Job started: ${result.job_id}`, "success");
     document.getElementById("btn-start-unlearn").disabled = true;
@@ -5493,13 +6066,21 @@ async function startUnlearn() {
   } catch (e) { log(`Error: ${e.message}`, "error"); }
 }
 
-function stopUnlearn() {
-  if (state.currentJobId) {
-    clearInterval(state.unlearnPollTimer);
-    state.currentJobId = null;
-    document.getElementById("btn-start-unlearn").disabled = false;
-    document.getElementById("btn-start-unlearn").innerHTML = `<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M4 2.5l8 4.5-8 4.5V2.5z" fill="currentColor"/></svg>Start Unlearning`;
-    log("Unlearning stopped", "warning");
+async function stopUnlearn() {
+  clearInterval(state.unlearnPollTimer);
+  state.currentJobId = null;
+  document.getElementById("btn-start-unlearn").disabled = false;
+  document.getElementById("btn-start-unlearn").innerHTML = `<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M4 2.5l8 4.5-8 4.5V2.5z" fill="currentColor"/></svg>Start Unlearning`;
+  // Stopping is an undo, not just a UI reset: the backend holds the exact
+  // originals of every tensor this run touched.
+  try {
+    const res = await API.rpc("unlearn_stop");
+    if (res.error) { log(`Stop failed: ${res.error}`, "error"); return; }
+    log(`Unlearning stopped — restored ${res.restored_tensors || 0} tensor(s)`, "warning");
+    toast(`Stopped — restored ${res.restored_tensors || 0} tensor(s)`, "warning", 3500);
+    await refreshAfterNodeSurgery();
+  } catch (e) {
+    log(`Stop failed: ${e.message}`, "error");
   }
 }
 
@@ -5919,9 +6500,12 @@ function populateLayerSelect(select, tensorCounts) {
     const opt = document.createElement("option");
     opt.value = layer.name;
     const count = tensorCounts ? tensorCounts[layer.name] : null;
+    // GGUF/safetensors layers use total_params; parsed .py definitions use
+    // param_count (an estimate from literal constructor args).
+    const params = layer.total_params ?? layer.param_count;
     opt.textContent = count != null
-      ? `${layer.name} · ${count} tensor${count === 1 ? "" : "s"} · ${formatParams(layer.total_params)}`
-      : `${layer.name} (${formatParams(layer.total_params)})`;
+      ? `${layer.name} · ${count} tensor${count === 1 ? "" : "s"} · ${formatParams(params)}`
+      : `${layer.name} (${formatParams(params)})`;
     select.appendChild(opt);
   });
   if (current) select.value = current;
@@ -5992,6 +6576,12 @@ async function loadPlatform() {
 // ══════════════════════════════════════════
 
 function formatParams(n) {
+  // Python source definitions carry an *estimated* per-layer param count under
+  // `param_count`, and tensor-less layers can have no count at all. Rendering
+  // those used to throw (undefined.toString()) inside the weight explorer and
+  // abort the whole model load.
+  if (n == null || !Number.isFinite(Number(n))) return "—";
+  n = Number(n);
   if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`;
   if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
   if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
@@ -6837,6 +7427,7 @@ function wire3DInteractions(nn) {
         // Mirror the selection into the shared inspector so the properties
         // panel and weight explorer stay in sync with the 3D view.
         if (typeof selectTensor === "function") selectTensor(hit.node.name);
+        if (typeof renderUnlearnNodes === "function") renderUnlearnNodes();
       } else {
         state.selectedNode3d = -1;
         nn.setSelected(-1);

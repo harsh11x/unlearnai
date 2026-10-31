@@ -2,6 +2,10 @@
 
 Cross-platform Electron IDE for AI model visualization and unlearning.
 
+> The complete, status-honest project guide is
+> [`docs/PROJECT.md`](../../docs/PROJECT.md).
+
+
 ```
 desktop/
 ├── shared/          # Core Electron app (shared across all platforms)
@@ -97,16 +101,30 @@ persists with the rest of the preferences.
 - Monochromatic rendering matching the IDE theme
 
 ### Unlearn Panel
-- Configure target capability, method, hyperparameters
-- Watch the unlearning process in real-time:
-  1. **Erase phase** — Nodes are deleted one by one (red X marks)
-  2. **Retrain phase** — Progress bar while the lean model retrains
-  3. **Done** — Final stats displayed
+- Queue explicit target nodes from a 3D-graph click or the Weight Explorer
+- **Delete mode**: **Ablate** zeroes the selected tensors and keeps them in the
+  export (same shapes, written as zeros); **Remove** omits them from the model
+  and the export. The confirmation states the resulting file. **Restore** puts
+  the exact originals back
+- Operations: node ablation, magnitude prune, attenuation, noise injection
+- Reports the real parameter count changed — no fabricated loss curve, because a
+  weights-only checkpoint has no forward pass to train
+- **Retrain (LoRA heal)** runs a real gradient fit against a HuggingFace
+  directory through `ml.modules.trainer`; it reports the exact blocker (missing
+  tokenizer, `transformers`, `peft`) instead of pretending to train
 
 ### Model Support
-- `.safetensors` — Full tensor metadata parsing (names, shapes, dtypes)
-- `.pt` / `.bin` / `.onnx` — Detected as model files
-- Model directories — Browsed for config files
+- `.safetensors` / `.pt` / `.pth` / `.bin` / `.ckpt` — full tensor inspection,
+  node surgery and Safetensors export
+- `.gguf` — header structure, streaming statistics, heatmaps and node ablation
+  on supported quant types
+- `.onnx`, `.h5` / `.hdf5`, `.npy` / `.npz`, `.pb` / `.tflite`, `.mlmodel`,
+  `.pkl` / `.pickle` / `.joblib`, `.caffemodel`, `.weights` / `.dat` — metadata
+  and structure where the format allows
+- `.py` — parsed statically with `ast` (never imported or executed) into classes,
+  `nn.Module` layers and estimated parameter counts from literal constructor args
+- `.ipynb` — notebook cell and embedded-model analysis
+- Model directories — HuggingFace-style shards plus a config
 
 ## Architecture Decisions
 

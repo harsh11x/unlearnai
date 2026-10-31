@@ -390,8 +390,16 @@ def test_truncated_input():
         check("truncated Q4_K raises ValueError", True)
 
 
-def test_real_model_tensor(gguf_path):
-    """Dequantize a real tensor from the user's GGUF and sanity-check it."""
+def test_real_model_tensor(gguf_path=None):
+    """Dequantize a real tensor from the user's GGUF and sanity-check it.
+
+    Pytest collects this without arguments, so the default path (or GGUF_PATH)
+    is used there; the __main__ runner below can still pass an explicit file.
+    """
+    if gguf_path is None:
+        gguf_path = os.environ.get("GGUF_PATH") or os.path.expanduser(
+            "~/Downloads/remap-studio-models/qwen2.5-coder-0.5b-q4_k_m.gguf"
+        )
     print(f"\n— real model: {os.path.basename(gguf_path)} —")
     if not os.path.exists(gguf_path):
         print(f"SKIP  {gguf_path} not found")

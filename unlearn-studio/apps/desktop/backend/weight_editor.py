@@ -730,6 +730,14 @@ class GGUFWeightEditor:
             "bytes": written + len(header_bytes) + 8,
             "edits_applied": sum(len(v) for v in self.edits.values()),
             "deleted_omitted": len(self.deleted),
+            # Ablated tensors stay in the file and are written as zeros, so the
+            # caller can state that instead of implying they were omitted.
+            "ablated_written": sum(
+                1
+                for name, edits in self.edits.items()
+                if name not in self.deleted
+                and any(getattr(e, "op", None) == "zero" for e in edits)
+            ),
         }
 
     def export_tensor_stream(self, name, path, dtype="float32", progress=None):

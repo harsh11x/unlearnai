@@ -6,6 +6,7 @@ Model Loader — Load models from various formats:
 - .onnx (ONNX models — metadata only, no training support)
 - .gguf (GGUF quantized models — metadata + weight extraction)
 - .ipynb (Jupyter notebooks — extract embedded model data)
+- .py (Python model definitions — static analysis, no execution)
 - .h5 / .hdf5 (Keras/HDF5 models)
 - .pkl / .pickle / .joblib (Pickle/joblib serialized models)
 - .npy / .npz (NumPy arrays)
@@ -93,6 +94,12 @@ class ModelLoader:
 
     def load(self, path: str) -> Tuple[Optional[torch.nn.Module], dict]:
         """Load a model from a file. Returns (model, metadata)."""
+        # Clear on-demand GGUF state first. Without this, opening a safetensors
+        # or .py file after a GGUF left weight_editor "attached" to the previous
+        # model and every stats request read the wrong file.
+        self.gguf_path = None
+        self.gguf_tensor_info = {}
+        self.gguf_data_offset = None
         ext = os.path.splitext(path)[1].lower()
 
         if ext == ".safetensors":
@@ -105,6 +112,8 @@ class ModelLoader:
             return self._load_gguf(path)
         elif ext == ".ipynb":
             return self._load_ipynb(path)
+        elif ext == ".py":
+            return self._load_python(path)
         elif ext in (".h5", ".hdf5"):
             return self._load_h5(path)
         elif ext in (".pkl", ".pickle", ".joblib"):
@@ -125,6 +134,9 @@ class ModelLoader:
 
     def load_folder(self, path: str) -> Tuple[Optional[torch.nn.Module], dict]:
         """Load a model from a HuggingFace-style directory."""
+        self.gguf_path = None
+        self.gguf_tensor_info = {}
+        self.gguf_data_offset = None
         config_path = os.path.join(path, "config.json")
         if not os.path.exists(config_path):
             raise FileNotFoundError(f"No config.json found in {path}")
@@ -775,6 +787,298 @@ class ModelLoader:
 
         return None, ipynb_metadata
 
+    # Constructor call suffixes recognised as neural-network layers. Matching on
+    # the suffix means `nn.Linear`, `torch.nn.Linear` and a bare `Linear` all
+    # resolve to the same kind.
+    _LAYER_KINDS = {
+        "linear": "linear", "lazylinear": "linear",
+        "embedding": "embedding", "embeddingbag": "embedding",
+        "conv1d": "conv", "conv2d": "conv", "conv3d": "conv",
+        "convtranspose1d": "conv", "convtranspose2d": "conv",
+        "convtranspose3d": "conv",
+        "layernorm": "norm", "groupnorm": "norm", "batchnorm1d": "norm",
+        "batchnorm2d": "norm", "batchnorm3d": "norm", "rmsnorm": "norm",
+        "dropout": "none", "dropout1d": "none", "dropout2d": "none",
+        "relu": "none", "gelu": "none", "silu": "none", "softmax": "none",
+        "multiheadattention": "attention",
+        "transformerencoderlayer": "transformer",
+        "transformerdecoderlayer": "transformer",
+        "lstm": "recurrent", "gru": "recurrent", "rnn": "recurrent",
+    }
+
+    @staticmethod
+    def _dotted_name(node) -> str:
+        """Best-effort dotted spelling of a Name/Attribute expression."""
+        import ast
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            left = ModelLoader._dotted_name(node.value)
+            return f"{left}.{node.attr}" if left else node.attr
+        return ""
+
+    @staticmethod
+    def _eval_static(node, env: dict):
+        """Evaluate a small numeric expression against literal defaults.
+
+        Constructor sizes are usually spelled `nn.Linear(dim, dim * 4)`, not as
+        bare numbers. Resolving the common arithmetic forms gives a useful
+        parameter estimate without executing the file.
+        """
+        import ast
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
+        if isinstance(node, ast.Name) and node.id in env:
+            return env[node.id]
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            value = ModelLoader._eval_static(node.operand, env)
+            if value is None:
+                return None
+            return -value if isinstance(node.op, ast.USub) else value
+        if isinstance(node, (ast.Tuple, ast.List)):
+            items = [ModelLoader._eval_static(e, env) for e in node.elts]
+            return None if any(i is None for i in items) else items
+        if isinstance(node, ast.BinOp):
+            left = ModelLoader._eval_static(node.left, env)
+            right = ModelLoader._eval_static(node.right, env)
+            if left is None or right is None:
+                return None
+            try:
+                if isinstance(node.op, ast.Add):
+                    return left + right
+                if isinstance(node.op, ast.Sub):
+                    return left - right
+                if isinstance(node.op, ast.Mult):
+                    return left * right
+                if isinstance(node.op, ast.FloorDiv):
+                    return left // right
+                if isinstance(node.op, ast.Div):
+                    return left / right
+                if isinstance(node.op, ast.Pow):
+                    return left ** right
+            except Exception:
+                return None
+        return None
+
+    @classmethod
+    def _literal_args(cls, call, env: dict = None) -> list:
+        """Positional and keyword constructor arguments resolvable statically."""
+        env = env or {}
+        values = [cls._eval_static(arg, env) for arg in getattr(call, "args", [])[:6]]
+        keywords = {}
+        for kw in getattr(call, "keywords", [])[:8]:
+            if not kw.arg:
+                continue
+            value = cls._eval_static(kw.value, env)
+            if value is not None:
+                keywords[kw.arg] = value
+        return values, keywords
+
+    @classmethod
+    def _estimate_layer_params(cls, kind: str, args: list, kwargs: dict) -> int:
+        """Parameter estimate from literal constructor arguments only.
+
+        Returns 0 when the shape is not knowable statically; the caller marks
+        the total as estimated rather than pretending every layer resolved.
+        """
+        def dim(value) -> int:
+            if isinstance(value, (list, tuple)):
+                total = 1
+                for v in value:
+                    if not isinstance(v, int):
+                        return 0
+                    total *= v
+                return total
+            return value if isinstance(value, int) else 0
+
+        if kind == "linear":
+            i = kwargs.get("in_features", args[0] if len(args) > 0 else 0)
+            o = kwargs.get("out_features", args[1] if len(args) > 1 else 0)
+            bias = kwargs.get("bias", True)
+            if isinstance(i, int) and isinstance(o, int) and i > 0 and o > 0:
+                return i * o + (o if bias else 0)
+        elif kind == "embedding":
+            n = kwargs.get("num_embeddings", args[0] if len(args) > 0 else 0)
+            d = kwargs.get("embedding_dim", args[1] if len(args) > 1 else 0)
+            if isinstance(n, int) and isinstance(d, int) and n > 0 and d > 0:
+                return n * d
+        elif kind == "conv":
+            o = kwargs.get("out_channels", args[1] if len(args) > 1 else 0)
+            i = kwargs.get("in_channels", args[0] if len(args) > 0 else 0)
+            k = dim(kwargs.get("kernel_size", args[2] if len(args) > 2 else 0))
+            groups = kwargs.get("groups", 1)
+            if isinstance(o, int) and isinstance(i, int) and isinstance(groups, int) and k and groups > 0:
+                return o * (i // groups) * k + o
+        elif kind == "norm":
+            d = dim(kwargs.get("normalized_shape", kwargs.get("num_features", args[0] if args else 0)))
+            if d:
+                return 2 * d
+        elif kind == "attention":
+            e = kwargs.get("embed_dim", args[0] if args else 0)
+            if isinstance(e, int) and e > 0:
+                return 4 * e * e + 4 * e
+        elif kind == "transformer":
+            d = kwargs.get("d_model", args[0] if args else 0)
+            f = kwargs.get("dim_feedforward", 4 * d if isinstance(d, int) else 0)
+            if isinstance(d, int) and d > 0 and isinstance(f, int):
+                return 12 * d * d + 8 * d * f
+        return 0
+
+    def _load_python(self, path: str) -> Tuple[None, dict]:
+        """Inspect a Python model definition without executing it.
+
+        A .py file stores code, not weights: there is nothing to unlearn here.
+        What *is* real is the structure — classes, nn.Module layers, literal
+        constructor sizes, functions and imports — so the app can show what the
+        file defines. The file is parsed with ``ast``, never imported, because
+        importing a random checkpoint's source would run arbitrary code.
+        """
+        import ast
+
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                source = f.read()
+        except OSError as e:
+            return None, {
+                "format": "python", "path": path, "filename": os.path.basename(path),
+                "size_bytes": 0, "trainable": False,
+                "error": f"Could not read {path}: {e}", "parse_error": True,
+            }
+
+        try:
+            tree = ast.parse(source, filename=path)
+        except SyntaxError as e:
+            return None, {
+                "format": "python", "path": path, "filename": os.path.basename(path),
+                "size_bytes": os.path.getsize(path), "trainable": False,
+                "error": f"Syntax error at line {e.lineno}: {e.msg}", "parse_error": True,
+            }
+
+        imports, classes, functions, layers = [], [], [], []
+        total_params = 0
+        estimated_layers = 0
+
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                imports.extend(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imports.append(node.module or "")
+
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef):
+                functions.append({
+                    "name": node.name,
+                    "args": [a.arg for a in node.args.args],
+                    "line": node.lineno,
+                })
+                continue
+            if not isinstance(node, ast.ClassDef):
+                continue
+
+            bases = [self._dotted_name(b) for b in node.bases]
+            methods = [n.name for n in node.body if isinstance(n, ast.FunctionDef)]
+            class_layers = []
+
+            for sub in node.body:
+                if not isinstance(sub, ast.FunctionDef) or sub.name != "__init__":
+                    continue
+                # Literal defaults from the constructor (vocab=32000, dim=512)
+                # are the environment for expressions like `dim * 4`.
+                env = {}
+                positional = list(sub.args.args)
+                defaults = list(sub.args.defaults)
+                for arg, default in zip(positional[-len(defaults):] if defaults else [], defaults):
+                    try:
+                        env[arg.arg] = ast.literal_eval(default)
+                    except Exception:
+                        pass
+                for arg, default in zip(sub.args.kwonlyargs, sub.args.kw_defaults):
+                    if default is None:
+                        continue
+                    try:
+                        env[arg.arg] = ast.literal_eval(default)
+                    except Exception:
+                        pass
+                for stmt in ast.walk(sub):
+                    if not isinstance(stmt, ast.Assign) or not isinstance(stmt.value, ast.Call):
+                        continue
+                    dotted = self._dotted_name(stmt.value.func)
+                    suffix = dotted.rsplit(".", 1)[-1].lower()
+                    kind = self._LAYER_KINDS.get(suffix)
+                    if kind is None:
+                        continue
+                    attr = ""
+                    if stmt.targets and isinstance(stmt.targets[0], ast.Attribute):
+                        attr = stmt.targets[0].attr
+                    elif stmt.targets and isinstance(stmt.targets[0], ast.Name):
+                        attr = stmt.targets[0].id
+                    args, kwargs = self._literal_args(stmt.value, env)
+                    count = self._estimate_layer_params(kind, args, kwargs)
+                    if count:
+                        estimated_layers += 1
+                    total_params += count
+                    entry = {
+                        "name": f"{node.name}.{attr or suffix}",
+                        "cls": node.name,
+                        "attr": attr or suffix,
+                        "kind": kind,
+                        "param_count": count,
+                        "tensor_count": 1,
+                        "line": stmt.lineno,
+                    }
+                    class_layers.append(entry)
+                    layers.append(entry)
+
+            classes.append({
+                "name": node.name,
+                "bases": bases,
+                "methods": methods,
+                "line": node.lineno,
+                "layer_count": len(class_layers),
+            })
+
+        module_classes = [c for c in classes if any("module" in b.lower() for b in c["bases"])]
+        architecture = module_classes[0]["name"] if module_classes else (classes[0]["name"] if classes else "(no class)")
+
+        metadata = {
+            "format": "python",
+            "path": path,
+            "filename": os.path.basename(path),
+            "size_bytes": os.path.getsize(path),
+            "trainable": False,
+            "editable": False,
+            "architecture": architecture,
+            "classes": classes,
+            "functions": functions,
+            "imports": sorted(set(i for i in imports if i))[:30],
+            "layers": layers,
+            "layer_groups": [
+                {"name": c["name"], "param_count": 0, "tensor_count": c["layer_count"]}
+                for c in classes
+            ],
+            "tensors": [],
+            "tensor_count": 0,
+            "total_params": total_params,
+            "estimated_params": estimated_layers > 0,
+            "estimated_layer_count": estimated_layers,
+            "summary": {
+                "architecture": architecture,
+                "total_params": total_params,
+                "total_layers": len(layers),
+                "class_count": len(classes),
+                "function_count": len(functions),
+                "format": "python source",
+                "quantized": False,
+            },
+            "info": (
+                "Python model definition — parsed, not executed. Source files contain "
+                "no numeric weights, so weight editing and unlearning need the saved "
+                "checkpoint (.safetensors/.pt). Parameter counts are estimates from "
+                "literal constructor arguments."
+            ),
+        }
+        return None, metadata
+
     def _load_config(self, path: str) -> Tuple[None, dict]:
         """Load a JSON/YAML config file."""
         import yaml
@@ -1058,7 +1362,7 @@ class ModelLoader:
                     f"Could not load '{ext or '(no extension)'}' file. "
                     "Supported formats: .safetensors, .pt, .pth, .bin, .ckpt, .gguf, .onnx, "
                     ".h5, .hdf5, .pkl, .pickle, .joblib, .npy, .npz, .pb, .tflite, "
-                    ".mlmodel, .mlpackage, .weights, .dat, .model, .caffemodel, .ipynb, .json, .yaml. "
+                    ".mlmodel, .mlpackage, .weights, .dat, .model, .caffemodel, .ipynb, .py, .json, .yaml. "
                     "Try renaming the file with the correct extension, or place it in a directory with config.json."
                 ),
             }

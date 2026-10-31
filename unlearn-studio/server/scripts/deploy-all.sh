@@ -33,7 +33,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SERVER_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$SERVER_DIR/.." && pwd)"
 DESKTOP_SHARED="$REPO_ROOT/apps/desktop/shared"
-DIST="$REPO_ROOT/apps/dist"
+DIST="$REPO_ROOT/apps/desktop/dist"
 OSAPPS="$SERVER_DIR/osapps"
 
 SSH="$AWS_USER@$AWS_HOST"

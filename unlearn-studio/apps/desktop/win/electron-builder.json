@@ -11,6 +11,10 @@
     "!node_modules/.cache/**",
     "!build-mac.sh",
     "!build-win.sh",
+    "!afterPack.js",
+    "!package-lock.json",
+    "!README.md",
+    "!scripts/**",
     "!../mac/**",
     "!../win/**",
     "!../dist/**"
@@ -21,6 +25,8 @@
       "to": "backend",
       "filter": [
         "**/*.py",
+        "!__pycache__/**",
+        "!test_*.py",
         "requirements.txt"
       ]
     }
