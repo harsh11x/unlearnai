@@ -1,0 +1,107 @@
+Subject: Unlearn Studio - removing a capability from a model, and measuring whether it actually worked
+
+Hi [Name],
+
+I wanted to put in writing what we are building, why we started it, and where
+it honestly stands today. It may be useful to you, or to someone on your team
+looking at model editing.
+
+THE SHORT VERSION
+
+Unlearn Studio is a research toolkit and a desktop app for editing an
+open-weight language model in a controlled way - mainly removing one specific
+capability, such as writing Python - and then measuring whether the removal
+actually happened. Everything is built around one rule: a capability claim only
+counts if there is a measured before and after, with the collateral damage
+reported next to it.
+
+WHY WE STARTED
+
+The project began with a result we did not like. We ran a retain-aware gradient
+edit on CodeGen-350M to reduce Python. On our probe suite, Python went from 50%
+to 0%. So did JavaScript (50% to 0%), TypeScript (100% to 0%) and C++ (75% to
+0%). That was only five steps on CPU with a 350M model, so the numbers
+themselves are not the point. The shape of the result is: the capability was not
+sitting in a tidy set of weights we could subtract. It shared parameters with
+everything else we wanted to keep.
+
+Most unlearning demos stop at "the target dropped" and do not show that table.
+We decided the table is the product.
+
+WHAT WE ARE TRYING TO DO
+
+1. Make the capability the unit, not the checkpoint. Instead of damaging shared
+   weights, each capability sits in a small low-rank adapter beside an untouched
+   base model. "Unlearn" becomes detach the adapter. "Relearn" becomes train a
+   new one. "Combine" becomes attach several and measure how much they interfere
+   with each other.
+
+2. Make every claim auditable. Each adapter records the base model it was fitted
+   to, the probes it was scored on, the before/after numbers, the collateral
+   damage and a verdict. Anything not measured stays labelled unverified, and it
+   is never presented as evidence of a capability.
+
+3. Make refusal a normal outcome. If there is no tokenizer, no forward pass, or
+   no compatible base model, the tool says so and stops, instead of producing a
+   number that looks like evidence.
+
+4. Keep the self-improvement loop on a leash. The loop can change adapters, but
+   it cannot change the held-out tests it is judged by. It is bounded
+   self-improvement against a fixed measurement - not autonomy in any general
+   sense.
+
+WHAT IS WORKING TODAY
+
+- Probe-based evaluation: 89 probes across 24 categories (20 Python categories
+  plus five capabilities we protect, such as JavaScript, TypeScript and C++),
+  with direct, paraphrased, indirect and debugging variants. This is how
+  "forgetting" and "retention" are both scored.
+
+- A gradient editing pipeline that produces before/after deltas, collateral
+  damage, a robustness check and a written report per run. That is the pipeline
+  that produced the CodeGen result above.
+
+- A capability module system: train a module, attach or detach it from the base
+  model, register it with its evidence, measure interference between two
+  modules, fuse a set into one dense model behind a fidelity gate, and run the
+  bounded loop. Recorded measurements can be re-analysed on a machine with no
+  GPU, which is what keeps a result auditable rather than trusted.
+
+- A desktop IDE for the hands-on part: open Safetensors, PyTorch, GGUF or a
+  model folder, inspect real weight statistics and heatmaps, make exact and
+  reversible tensor edits (zero, scale, prune, remove), export a checkpoint, and
+  browse the module registry. GGUF weights are dequantized on demand.
+
+- Verification we can point to: 110 tests pass on the paths that do not need
+  torch; tensor ablation/removal/restore was checked end to end with exported
+  files; GGUF dequantization was checked against a real 0.5B Q4_K_M model with
+  291 tensors.
+
+WHAT WE DO NOT CLAIM
+
+- No formal unlearning guarantee. This is empirical model editing measured by
+  behavioural probes, not differential privacy or a certificate of erasure.
+- No knowledge transfer between model families. An adapter is bound to the base
+  model and tokenizer it was fitted to, and the tool refuses a foreign base.
+- No end-to-end LoRA retrain result yet. The path is implemented, but it has not
+  completed a real fit on our machine because of a missing dependency.
+- Pattern matching is brittle, and a 350M model is weak evidence. Both are known
+  and written down rather than smoothed over.
+
+WHERE WE WOULD VALUE YOUR INPUT
+
+We are moving next to larger models (1B-7B) and real GPU runs, and we would
+rather be told the framing is wrong now than after we scale it. Specifically:
+does "capability as a detachable module" match how you would audit a model
+edit? Is measured interference between modules a useful signal, or a proxy that
+will not survive contact with real workloads? And is pattern-matched probe
+scoring good enough for a first pass, or should we move to semantic grading
+before publishing numbers?
+
+Happy to walk you through the desktop app or send a sample report. Either way,
+thanks for reading.
+
+Best,
+Harsh
+[role / affiliation]
+[email]

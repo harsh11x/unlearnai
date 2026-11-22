@@ -1,0 +1,1 @@
+Your AI model knows too much. Remap Studios deletes the neurons it doesn't need — LLaMA 2 7B goes from 13.5 GB to 9.3 GB with 99.2% of its accuracy intact, and the average cut is 46.1% of the compute. Desktop app in early access at remapstudios.com.

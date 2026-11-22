@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>remap — brag</title>
+<style>
+  @font-face{font-family:'Space Grotesk';src:url('assets/SpaceGrotesk.woff2') format('woff2');font-weight:300 700;font-display:block;}
+  @font-face{font-family:'Inter';src:url('assets/Inter.woff2') format('woff2');font-weight:100 900;font-display:block;}
+  @font-face{font-family:'JetBrains Mono';src:url('assets/JetBrainsMono.woff2') format('woff2');font-weight:100 800;font-display:block;}
+
+  :root{
+    --bg:#fafafa; --surface:#f0f0f0; --line:#d4d4d4; --line-strong:#a3a3a3;
+    --text:#0a0a0a; --muted:#525252; --subtle:#737373; --green:#22c55e; --red:#ef4444;
+  }
+  *{margin:0;padding:0;box-sizing:border-box;}
+  html,body{background:var(--bg);}
+  body{width:1920px;height:1080px;overflow:hidden;}
+  .stage{
+    position:relative;width:1920px;height:1080px;overflow:hidden;background:var(--bg);
+    font-family:'Inter',sans-serif;color:var(--text);
+    -webkit-font-smoothing:antialiased;
+  }
+
+  /* ---------- ground ---------- */
+  .ground{position:absolute;inset:0;background:var(--bg);}
+  .grid{
+    position:absolute;inset:-60px;opacity:.55;
+    background-image:
+      linear-gradient(to right, rgba(0,0,0,.045) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(0,0,0,.045) 1px, transparent 1px);
+    background-size:60px 60px;
+    mask-image:radial-gradient(120% 100% at 25% 30%, rgba(0,0,0,.9), rgba(0,0,0,.25) 70%, transparent 100%);
+    -webkit-mask-image:radial-gradient(120% 100% at 25% 30%, rgba(0,0,0,.9), rgba(0,0,0,.25) 70%, transparent 100%);
+  }
+  .veil{
+    position:absolute;inset:0;pointer-events:none;
+    background:linear-gradient(100deg, rgba(250,250,250,.96) 0%, rgba(250,250,250,.86) 32%, rgba(250,250,250,0) 62%);
+  }
+
+  /* ---------- graph ---------- */
+  #graphWorld{position:absolute;left:0;top:0;transform-origin:0 0;will-change:transform,opacity;}
+  #graph{display:block;overflow:visible;}
+  .layerLabel{
+    font-family:'JetBrains Mono',monospace;font-size:11px;letter-spacing:.18em;fill:#b3b3b3;
+    text-transform:uppercase;
+  }
+
+  /* ---------- shared type ---------- */
+  .mono{font-family:'JetBrains Mono',monospace;letter-spacing:.18em;text-transform:uppercase;}
+  .chip{
+    display:inline-block;font-family:'JetBrains Mono',monospace;font-size:13px;letter-spacing:.2em;
+    text-transform:uppercase;color:var(--muted);border:1px solid var(--line);
+    padding:8px 13px 7px;background:var(--bg);white-space:nowrap;
+  }
+  .h1{
+    font-family:'Space Grotesk',sans-serif;font-weight:700;letter-spacing:-.038em;
+    font-size:132px;line-height:.96;color:var(--text);
+  }
+  .h1 .line{display:block;}
+  .h1 .line > span{display:block;}
+
+  #typeBlock{position:absolute;left:120px;top:0;width:1200px;}
+  #chip1{position:absolute;left:0;top:142px;}
+  #h1{position:absolute;left:0;top:238px;white-space:nowrap;}
+  #s2small{
+    position:absolute;left:0;top:244px;font-family:'Space Grotesk',sans-serif;font-weight:500;
+    font-size:38px;letter-spacing:-.02em;color:var(--subtle);white-space:nowrap;
+  }
+  #h2{position:absolute;left:0;top:306px;white-space:nowrap;}
+  #s1rule{position:absolute;left:0;top:600px;height:1px;background:var(--line);width:760px;transform-origin:0 0;}
+
+  /* ---------- panel ---------- */
+  .panel{
+    position:absolute;left:100px;top:84px;width:1720px;height:912px;
+    border:1px solid var(--line);background:transparent;
+  }
+  .panel .phead{
+    display:flex;align-items:center;justify-content:space-between;height:60px;padding:0 26px;
+    border-bottom:1px solid var(--line);
+  }
+  .phead .brand{display:flex;align-items:center;gap:10px;}
+  .phead .brand img{width:20px;height:20px;object-fit:contain;display:block;}
+  .phead .brand .word{font-family:'Space Grotesk',sans-serif;font-weight:700;font-size:19px;letter-spacing:-.02em;}
+  .phead .brand .word em{font-style:normal;font-weight:400;color:var(--subtle);}
+  .phead .sep{width:1px;height:16px;background:var(--line);margin:0 4px;}
+  .phead .tag{font-family:'JetBrains Mono',monospace;font-size:11px;letter-spacing:.18em;color:var(--subtle);text-transform:uppercase;}
+  .phead .model{font-family:'JetBrains Mono',monospace;font-size:12px;letter-spacing:.14em;color:var(--muted);text-transform:uppercase;}
+
+  .pbody{position:absolute;left:0;top:60px;right:0;bottom:0;display:flex;}
+  .stagecol{position:relative;flex:0 0 1120px;border-right:1px solid var(--line);}
+  .rail{position:relative;flex:1;padding:44px 48px 40px;}
+  .rail .lbl{font-family:'JetBrains Mono',monospace;font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:var(--subtle);}
+  .rail .val{font-family:'Space Grotesk',sans-serif;font-weight:700;letter-spacing:-.03em;font-size:56px;line-height:1;margin-top:12px;}
+  .rail .val .unit{font-size:30px;color:var(--subtle);font-weight:500;margin-left:4px;}
+  .rail .val .of{font-size:26px;color:var(--subtle);font-weight:500;margin-left:6px;}
+  .rail .rule{height:1px;background:var(--line);margin:34px 0;}
+  .rail .row + .row{margin-top:30px;}
+  .rail .green{color:var(--green);}
+
+  .bars .bline{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:9px;}
+  .bars .bline .k{font-family:'JetBrains Mono',monospace;font-size:11px;letter-spacing:.18em;color:var(--subtle);text-transform:uppercase;}
+  .bars .bline .v{font-family:'JetBrains Mono',monospace;font-size:14px;letter-spacing:.04em;color:var(--text);}
+  .bars .track{height:20px;background:var(--surface);position:relative;overflow:hidden;margin-bottom:24px;}
+  .bars .fill{position:absolute;left:0;top:0;bottom:0;width:100%;transform-origin:0 50%;}
+  .bars .fill.before{background:#171717;}
+  .bars .fill.after{background:var(--green);}
+
+  .pills{display:flex;gap:0;margin-top:6px;}
+  .pills .pill{flex:1;}
+  .pills .pill + .pill{border-left:1px solid var(--line);padding-left:26px;margin-left:26px;}
+  .pills .num{font-family:'Space Grotesk',sans-serif;font-weight:700;font-size:40px;letter-spacing:-.03em;margin-top:8px;display:flex;align-items:center;gap:9px;}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--green);display:inline-block;}
+
+  .stamp{
+    position:absolute;left:48px;bottom:34px;border:1px solid var(--green);color:var(--green);
+    font-family:'JetBrains Mono',monospace;font-size:12px;letter-spacing:.18em;text-transform:uppercase;
+    padding:8px 12px;background:rgba(34,197,94,.06);
+  }
+
+  .autoBtn{
+    position:absolute;left:838px;top:96px;width:196px;height:42px;border:1px solid var(--line-strong);
+    display:flex;align-items:center;justify-content:center;background:var(--bg);
+    font-family:'JetBrains Mono',monospace;font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:var(--text);
+  }
+
+  /* ---------- scene 4 ---------- */
+  #s4{position:absolute;left:120px;top:0;width:1680px;}
+  #s4 .chip{position:absolute;left:0;top:200px;}
+  #s4 h2{
+    position:absolute;left:0;top:252px;font-family:'Space Grotesk',sans-serif;font-weight:700;
+    font-size:92px;letter-spacing:-.038em;line-height:1;white-space:nowrap;
+  }
+  .cells{position:absolute;left:0;top:428px;width:1680px;display:flex;border-top:1px solid var(--line);border-left:1px solid var(--line);}
+  .cell{width:560px;height:296px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);padding:34px 38px;position:relative;}
+  .cell .k{font-family:'JetBrains Mono',monospace;font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:var(--subtle);}
+  .cell .n{font-family:'Space Grotesk',sans-serif;font-weight:700;font-size:112px;letter-spacing:-.045em;line-height:1;margin-top:22px;}
+  .cell .f{font-size:19px;color:var(--muted);margin-top:14px;letter-spacing:-.01em;}
+  .strip{
+    position:absolute;left:0;top:792px;width:1680px;border-top:1px solid var(--line);padding-top:22px;
+    display:flex;align-items:baseline;gap:34px;text-align:left;
+    font-family:'JetBrains Mono',monospace;font-size:13px;letter-spacing:.16em;text-transform:uppercase;color:var(--subtle);
+  }
+  .strip .mlist{display:flex;gap:30px;}
+  .strip .m{color:var(--text);font-weight:500;}
+  .strip .right{color:var(--green);margin-left:auto;}
+
+  /* ---------- scene 5 ---------- */
+  #s5{position:absolute;inset:0;}
+  #s5 .row{position:absolute;left:0;right:0;display:flex;justify-content:center;}
+  #s5 .markRow{top:290px;}
+  #s5 .markInner{display:flex;align-items:center;gap:16px;}
+  #s5 .markInner img{width:98px;height:98px;object-fit:contain;display:block;margin:-6px 0 0 -4px;}
+  #s5 .markInner .word{font-family:'Space Grotesk',sans-serif;font-weight:700;font-size:60px;letter-spacing:-.03em;}
+  #s5 .markInner .word em{font-style:normal;font-weight:400;color:var(--subtle);}
+  #s5 .tagRow{top:462px;}
+  #s5 .tag{font-family:'Space Grotesk',sans-serif;font-weight:500;font-size:58px;letter-spacing:-.03em;color:var(--text);white-space:nowrap;}
+  #s5 .btnRow{top:592px;}
+  #s5 .btn{
+    display:flex;align-items:center;justify-content:center;gap:14px;
+    background:#171717;color:#fafafa;height:74px;padding:0 38px;
+    font-family:'JetBrains Mono',monospace;font-size:15px;letter-spacing:.16em;text-transform:uppercase;
+  }
+  #s5 .urlRow{top:710px;}
+  #s5 .url{
+    font-family:'JetBrains Mono',monospace;font-size:15px;letter-spacing:.22em;
+    color:var(--subtle);text-transform:uppercase;
+  }
+  #s5 .trustRow{top:962px;}
+  #s5 .trust{
+    font-family:'JetBrains Mono',monospace;font-size:12px;letter-spacing:.2em;color:#a3a3a3;text-transform:uppercase;
+  }
+  .frame{position:absolute;left:60px;top:60px;right:60px;bottom:60px;border:1px solid var(--line);}
+
+  /* ---------- cursor ---------- */
+  #cursor{position:absolute;left:0;top:0;width:30px;height:34px;pointer-events:none;transform-origin:4px 3px;}
+  #cursor svg{display:block;overflow:visible;}
+  .ripple{position:absolute;left:-26px;top:-26px;width:52px;height:52px;border-radius:50%;border:1.5px solid var(--green);opacity:0;}
+</style>
+</head>
+<body>
+<div class="stage" id="stage">
+  <div class="ground"></div>
+  <div class="grid" id="grid"></div>
+
+  <div id="graphWorld">
+    <svg id="graph" width="1300" height="820" viewBox="0 0 1300 820"></svg>
+  </div>
+
+  <div class="veil" id="veil"></div>
+
+  <!-- scenes 1 + 2 -->
+  <div id="typeBlock">
+    <div class="chip" id="chip1">Machine unlearning platform</div>
+    <div class="h1" id="h1">
+      <span class="line"><span>Your AI model</span></span>
+      <span class="line"><span>knows too much.</span></span>
+    </div>
+    <div id="s2small">Your AI model knows too much.</div>
+    <div class="h1" id="h2">
+      <span class="line"><span>Delete what it</span></span>
+      <span class="line"><span>doesn&rsquo;t need.</span></span>
+    </div>
+  </div>
+
+  <!-- scene 3 -->
+  <div class="panel" id="panel">
+    <div class="phead">
+      <div class="brand">
+        <img src="assets/logo.png" alt="" />
+        <span class="word">remap<em>studios</em></span>
+        <span class="sep"></span>
+        <span class="tag">Sandbox &middot; erase nodes</span>
+      </div>
+      <div class="model" id="modelTag">LLaMA 2 &middot; 7B &middot; 6.7B params</div>
+    </div>
+    <div class="pbody">
+      <div class="stagecol" id="stagecol">
+        <div class="autoBtn" id="autoBtn">Auto-erase</div>
+      </div>
+      <div class="rail">
+        <div class="row">
+          <div class="lbl">Nodes</div>
+          <div class="val"><span id="nodesVal">37</span><span class="of">&nbsp;/ 37</span></div>
+        </div>
+        <div class="row">
+          <div class="lbl">Compute saved</div>
+          <div class="val" id="saveVal">0<span class="unit">%</span></div>
+        </div>
+        <div class="rule"></div>
+        <div class="bars">
+          <div class="lbl">Model size</div>
+          <div class="bline" style="margin-top:18px;"><span class="k">Before</span><span class="v">13.5 GB</span></div>
+          <div class="track"><div class="fill before" id="barBefore"></div></div>
+          <div class="bline"><span class="k">After</span><span class="v" id="afterVal">13.5 GB</span></div>
+          <div class="track"><div class="fill after" id="barAfter"></div></div>
+        </div>
+        <div class="rule"></div>
+        <div class="pills">
+          <div class="pill">
+            <div class="lbl">Accuracy retained</div>
+            <div class="num"><span class="dot" id="accDot"></span><span id="accVal" class="green">99.2%</span></div>
+          </div>
+          <div class="pill">
+            <div class="lbl">Inference</div>
+            <div class="num"><span id="spdVal">2.3&times;</span></div>
+          </div>
+        </div>
+        <div class="stamp" id="stamp">&minus;4.2 GB &middot; same accuracy</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- scene 4 -->
+  <div id="s4">
+    <div class="chip">Measured on real models</div>
+    <h2>Smaller. Faster. Same accuracy.</h2>
+    <div class="cells" id="cells">
+      <div class="cell" id="cell0">
+        <div class="k">Avg compute reduction</div>
+        <div class="n" id="n0">0.0%</div>
+        <div class="f">without accuracy loss</div>
+      </div>
+      <div class="cell" id="cell1">
+        <div class="k">GPU hours saved</div>
+        <div class="n" id="n1">0.0M</div>
+        <div class="f">equivalent to $6.3M in compute</div>
+      </div>
+      <div class="cell" id="cell2">
+        <div class="k">Accuracy retained</div>
+        <div class="n" id="n2">0.0%</div>
+        <div class="f">after selective unlearning</div>
+      </div>
+    </div>
+    <div class="strip" id="strip">
+      <div class="label">Works with</div>
+      <div class="mlist">
+        <span class="m">LLaMA 2</span><span class="m">Mistral 7B</span><span class="m">CodeLlama</span><span class="m">Falcon</span><span class="m">Phi-2</span><span class="m">Gemma</span>
+      </div>
+      <div class="right">&minus;42% training cost</div>
+    </div>
+  </div>
+
+  <!-- scene 5 -->
+  <div id="s5">
+    <div class="frame" id="oFrame"></div>
+    <div class="row markRow"><div class="markInner" id="oMark">
+      <img src="assets/logo.png" alt="" />
+      <span class="word">remap<em>studios</em></span>
+    </div></div>
+    <div class="row tagRow"><div class="tag" id="oTag">Make AI models smaller, faster, smarter.</div></div>
+    <div class="row btnRow"><div class="btn" id="oBtn"><span>&darr;</span><span>Download desktop app</span></div></div>
+    <div class="row urlRow"><div class="url" id="oUrl">remapstudios.com</div></div>
+    <div class="row trustRow"><div class="trust" id="oTrust">SOC 2 compliant &middot; Self-hosted option &middot; No data leaves your infra</div></div>
+  </div>
+
+  <div id="cursor">
+    <svg width="30" height="34" viewBox="0 0 30 34">
+      <path d="M3 2 L3 26 L9.6 19.8 L14 29.5 L19 27.3 L14.8 17.9 L24 17.4 Z"
+            fill="#0a0a0a" stroke="#fafafa" stroke-width="1.6" stroke-linejoin="round"/>
+    </svg>
+    <div class="ripple" id="ripple"></div>
+  </div>
+</div>
+
+<script src="timeline.js"></script>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const clamp01 = v => Math.max(0, Math.min(1, v));
+  const lerp = (a,b,t) => a + (b-a)*t;
+  const easeOut = t => 1 - Math.pow(1-t,3);
+  const easeInOut = t => t < .5 ? 4*t*t*t : 1 - Math.pow(-2*t+2,3)/2;
+  const seg = (t,a,b) => clamp01((t-a)/(b-a));
+  const back = (t, s=1.7) => 1 + (s+1)*Math.pow(t-1,3) + s*Math.pow(t-1,2);
+  const NS = 'http://www.w3.org/2000/svg';
+
+  function rng(seed){ return function(){ seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+
+  /* ---------------- graph geometry ---------------- */
+  const W = 1300, H = 820, CX = W/2, CY = 410;
+  const layers = [
+    {x:70,   n:6,  label:'Input'},
+    {x:360,  n:9,  label:'Hidden 1'},
+    {x:650,  n:10, label:'Hidden 2'},
+    {x:940,  n:8,  label:'Hidden 3'},
+    {x:1230, n:4,  label:'Output'},
+  ];
+  const r = rng(20260827);
+  const nodes = [];
+  layers.forEach((L, li) => {
+    const top = 78, bot = H - 96;
+    for (let i = 0; i < L.n; i++) {
+      const y = top + (bot - top) * ((i + 0.5) / L.n) + (r() - .5) * 16;
+      nodes.push({ id: nodes.length, layer: li, x: L.x, y, base: {x: L.x, y}, r: 7.6 + r()*1.1, ph: r()*Math.PI*2 });
+    }
+  });
+  const byLayer = layers.map((_, li) => nodes.filter(n => n.layer === li));
+  const edges = [];
+  for (let li = 0; li < layers.length - 1; li++) {
+    byLayer[li].forEach(a => byLayer[li+1].forEach(b => edges.push({ a, b, ph: r()*Math.PI*2 })));
+  }
+
+  // deletion selection
+  const hidden = nodes.filter(n => n.layer > 0 && n.layer < 4);
+  const order = hidden.slice();
+  for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(r() * (i+1)); [order[i], order[j]] = [order[j], order[i]]; }
+  const deathTimes = [...TL.clicks, ...TL.autoDeletes];
+  order.slice(0, deathTimes.length).forEach((n, i) => { n.death = deathTimes[i]; });
+  // ambient deletions (abstract net, before the sandbox opens)
+  order.slice(deathTimes.length, deathTimes.length + 8).forEach((n, i) => {
+    n.ambient = TL.ambient[Math.floor(i / 3)] || TL.ambient[TL.ambient.length-1];
+  });
+
+  const svg = $('graph');
+  const gEdges = document.createElementNS(NS, 'g');
+  const gNodes = document.createElementNS(NS, 'g');
+  const gLabels = document.createElementNS(NS, 'g');
+  svg.appendChild(gEdges); svg.appendChild(gNodes); svg.appendChild(gLabels);
+
+  edges.forEach(e => {
+    const l = document.createElementNS(NS, 'line');
+    l.setAttribute('x1', e.a.x); l.setAttribute('y1', e.a.y);
+    l.setAttribute('x2', e.b.x); l.setAttribute('y2', e.b.y);
+    l.setAttribute('stroke', '#0a0a0a'); l.setAttribute('stroke-width', '1');
+    l.setAttribute('stroke-opacity', '0.10');
+    gEdges.appendChild(l);
+    e.el = l;
+  });
+  nodes.forEach(n => {
+    const c = document.createElementNS(NS, 'circle');
+    c.setAttribute('cx', n.x); c.setAttribute('cy', n.y); c.setAttribute('r', n.r);
+    c.setAttribute('fill', '#171717');
+    gNodes.appendChild(c);
+    n.el = c;
+  });
+  layers.forEach(L => {
+    const t = document.createElementNS(NS, 'text');
+    t.setAttribute('x', L.x); t.setAttribute('y', H - 44);
+    t.setAttribute('text-anchor', 'middle');
+    t.setAttribute('class', 'layerLabel');
+    t.textContent = L.label;
+    gLabels.appendChild(t);
+  });
+
+  const POSE_A = { x: 1730, y: 498, s: 1.18, o: 0.34 };
+  const POSE_B = { x: 660,  y: 574, s: 0.88, o: 1.0 };
+  function camPose(t) {
+    if (t < 2.45) return { x: POSE_A.x + Math.sin(t*0.55)*10, y: POSE_A.y + Math.cos(t*0.42)*7, s: POSE_A.s, o: POSE_A.o };
+    if (t < 4.62) return { x: POSE_A.x + Math.sin(t*0.55)*10, y: POSE_A.y + Math.cos(t*0.42)*7,
+                           s: POSE_A.s, o: lerp(0.34, 0.82, easeInOut(seg(t, 2.45, 2.95))) };
+    if (t < 5.35) {
+      const p = easeInOut(seg(t, 4.62, 5.30));
+      const a = { x: POSE_A.x + Math.sin(t*0.55)*10, y: POSE_A.y + Math.cos(t*0.42)*7, s: POSE_A.s, o: 0.82 };
+      return { x: lerp(a.x, POSE_B.x, p), y: lerp(a.y, POSE_B.y, p), s: lerp(a.s, POSE_B.s, p), o: lerp(a.o, POSE_B.o, p) };
+    }
+    return POSE_B;
+  }
+
+  function graphOpacity(t) {
+    if (t >= 10.42) return 0;                      // scenes 4 + 5: no graph
+    return camPose(t).o;
+  }
+
+  function nodeState(n, t) {
+    // returns {scale, deathP, erased}
+    let dead = false, since = 0;
+    if (n.ambient !== undefined && t >= n.ambient && t < 5.02) { dead = true; since = t - n.ambient; }
+    if (n.death !== undefined && t >= n.death) { dead = true; since = Math.max(since, t - n.death); }
+    if (!dead) return { scale: 1, flash: 0, gone: false, since: 0 };
+    // 0 -> 0.14s: flash red + swell, then collapse
+    const p = clamp01(since / 0.30);
+    const scale = since < 0.12 ? 1 + 0.55 * easeOut(since/0.12) : Math.max(0, 1.55 * (1 - easeOut(clamp01((since-0.12)/0.18))));
+    const flash = clamp01(1 - since/0.42);
+    return { scale, flash, gone: since > 0.32, since };
+  }
+
+  function renderGraph(t) {
+    const pose = camPose(t);
+    const gw = $('graphWorld');
+    gw.style.transform = `translate(${pose.x}px, ${pose.y}px) scale(${pose.s}) translate(${-CX}px, ${-CY}px)`;
+    gw.style.opacity = graphOpacity(t).toFixed(3);
+    const drift = Math.sin(t * 0.7) * 3.5;
+    nodes.forEach(n => {
+      const st = nodeState(n, t);
+      const y = n.base.y + drift * Math.sin(n.ph + t * 0.6);
+      n.el.setAttribute('cy', y);
+      n.el.setAttribute('r', Math.max(0, n.r * st.scale));
+      n.el.setAttribute('fill', st.flash > 0 ? '#ef4444' : '#171717');
+      n.el.setAttribute('opacity', st.scale <= 0.02 ? 0 : 1);
+    });
+    edges.forEach(e => {
+      const sa = nodeState(e.a, t), sb = nodeState(e.b, t);
+      const done = Math.max(sa.since, sb.since);
+      const op = 0.13 * Math.max(0, 1 - clamp01((done - 0.02) / 0.26));
+      if (op <= 0.001) { e.el.setAttribute('stroke-opacity', '0'); return; }
+      const pulse = Math.max(0, Math.sin(t * 2.6 + e.ph) - 0.955) * 14 * clamp01((t - 2.2) / 0.8);
+      e.el.setAttribute('stroke-opacity', (op * (1 + pulse * 0.9)).toFixed(3));
+      e.el.setAttribute('stroke', pulse > 0.2 ? '#22c55e' : '#0a0a0a');
+      e.el.setAttribute('stroke-width', (1 + pulse * 0.5).toFixed(2));
+    });
+    // layer captions only exist once the sandbox opens
+    gLabels.style.opacity = easeOut(seg(t, 5.25, 5.55)).toFixed(3);
+  }
+
+  /* ---------------- scene 1/2 type ---------------- */
+  function renderType(t) {
+    const h1 = $('h1'), h2 = $('h2'), chip = $('chip1'), small = $('s2small');
+    const block = $('typeBlock');
+
+    // scene 1 present from frame 0 (poster-safe, fully settled)
+    const s1 = 1 - easeInOut(seg(t, 2.42, 2.56));
+    h1.style.opacity = s1;
+    h1.style.transform = `translateY(${-30 * (1 - s1)}px)`;
+    chip.style.opacity = 1 - easeInOut(seg(t, 2.38, 2.52));
+
+    // scene 2
+    const smallIn = easeOut(seg(t, 2.52, 2.76));
+    small.style.opacity = smallIn * (1 - easeInOut(seg(t, 4.44, 4.66)));
+    small.style.transform = `translateY(${18 * (1 - smallIn)}px)`;
+
+    // wipe the block down from the top — no per-line clipping, so no glyph slivers
+    const wipe = easeInOut(seg(t, 2.62, 3.06));
+    h2.style.clipPath = wipe >= 1 ? 'none' : `inset(0 0 ${((1 - wipe) * 100).toFixed(2)}% 0)`;
+    const out2 = easeInOut(seg(t, 4.48, 4.70));
+    h2.style.opacity = t < 2.62 ? 0 : (1 - out2);
+    h2.style.transform = `translateY(${20 * (1 - wipe) - 34 * out2}px)`;
+
+    block.style.display = t > 5.2 ? 'none' : 'block';
+  }
+
+  /* ---------------- panel / sandbox ---------------- */
+  function deletedAt(t) { let c = 0; order.slice(0, deathTimes.length).forEach(n => { if (n.death <= t) c++; }); return c; }
+
+  function renderPanel(t) {
+    const panel = $('panel');
+    const inP = easeOut(seg(t, 4.72, 5.02));
+    const outP = t >= 10.45 ? 1 : 0;   // hard cut into the numbers
+    panel.style.opacity = inP * (1 - outP);
+    panel.style.transform = `translateY(${14 * (1 - inP)}px)`;
+    panel.style.display = (t < 4.66 || t >= 10.45) ? 'none' : 'block';
+    // the rail waits for the network to land, so nothing overlaps mid-flight
+    const railIn = easeOut(seg(t, 5.20, 5.50)) * (1 - outP);
+    const rail = panel.querySelector('.rail');
+    rail.style.opacity = railIn;
+    rail.style.transform = `translateY(${14 * (1 - easeOut(seg(t, 5.20, 5.50)))}px)`;
+    const headIn = easeOut(seg(t, 4.74, 4.98)) * (1 - outP);
+    panel.querySelector('.phead').style.opacity = headIn;
+    panel.querySelector('.stagecol').style.opacity = 1;
+
+    const del = deletedAt(t);
+    $('nodesVal').textContent = String(37 - del);
+    const pct = Math.round(100 * del / 37);
+    $('saveVal').innerHTML = pct + '<span class="unit">%</span>';
+
+    const bp = easeInOut(seg(t, TL.bars[0], TL.bars[1]));
+    const afterW = 100 - (100 - 69) * bp;
+    $('barAfter').style.width = afterW + '%';
+    $('barAfter').style.opacity = 1;
+    const mix = clamp01(bp / 0.45);
+    const cr = Math.round(212 + (34 - 212) * mix), cg = Math.round(212 + (197 - 212) * mix), cb = Math.round(212 + (94 - 212) * mix);
+    $('barAfter').style.background = `rgb(${cr},${cg},${cb})`;
+    $('barBefore').style.transform = `scaleX(${easeOut(seg(t, 4.98, 5.3))})`;
+    const gb = 13.5 - 4.2 * bp;
+    $('afterVal').textContent = gb.toFixed(1) + ' GB';
+
+    const acc = easeOut(seg(t, TL.accuracy, TL.accuracy + 0.3));
+    $('accVal').style.opacity = 0.16 + 0.84 * acc;
+    $('accDot').style.opacity = 0.12 + 0.88 * acc;
+    $('spdVal').style.opacity = 0.16 + 0.84 * acc;
+    $('accVal').style.transform = `translateY(${10 * (1 - acc)}px)`;
+    $('accVal').style.display = 'inline-block';
+
+    const st = easeOut(seg(t, TL.stamp, TL.stamp + 0.28));
+    $('stamp').style.opacity = st;
+    $('stamp').style.transform = `translateY(${10 * (1 - st)}px)`;
+
+    const ab = easeOut(seg(t, 4.98, 5.3));
+    $('autoBtn').style.opacity = ab;
+  }
+
+  function nodeScreen(n, t) {
+    const pose = camPose(t);
+    return {
+      x: pose.x + (n.x - CX) * pose.s,
+      y: pose.y + (n.y - CY) * pose.s,
+    };
+  }
+
+  // cursor only clicks the first seven; the rest go in the auto-erase burst
+  const sandboxNodes = order.slice(0, TL.clicks.length);
+
+  function renderCursor(t) {
+    const c = $('cursor');
+    if (t < 5.08 || t > 7.94) { c.style.opacity = 0; return; }
+    c.style.opacity = 1 - easeInOut(seg(t, 7.62, 7.9));
+    const pts = [];
+    pts.push({ t: 5.06, p: { x: 1440, y: 950 }, click: false });
+    sandboxNodes.forEach(n => pts.push({ t: n.death, p: nodeScreen(n, n.death), click: true }));
+    const btn = { x: 100 + 838 + 98, y: 84 + 60 + 96 + 21 }; // autoBtn centre
+    pts.push({ t: TL.autoClick, p: btn, click: true });
+    pts.push({ t: 7.62, p: { x: btn.x + 26, y: btn.y + 14 }, click: false });
+
+    let i = 0;
+    while (i < pts.length - 1 && t > pts[i+1].t) i++;
+    const a = pts[i], b = pts[i+1] || pts[i];
+    const segT = b.t > a.t ? clamp01((t - a.t) / (b.t - a.t)) : 1;
+    const p = easeInOut(segT);
+    const x = lerp(a.p.x, b.p.x, p);
+    const y = lerp(a.p.y, b.p.y, p) - Math.sin(Math.PI * p) * 24;
+    const press = Math.max(0, ...pts.filter(pt => pt.click).map(pt => 1 - clamp01(Math.abs(t - pt.t) / 0.07)));
+    c.style.transform = `translate(${x - 4}px, ${y - 3}px) scale(${1 - press * 0.12})`;
+    const rp = $('ripple');
+    const active = pts.filter(pt => pt.click && t >= pt.t && t - pt.t < 0.32).pop();
+    if (active) {
+      const q = clamp01((t - active.t) / 0.32);
+      rp.style.opacity = (1 - q) * 0.9;
+      rp.style.transform = `scale(${0.3 + 0.9 * easeOut(q)})`;
+      rp.style.left = (active.p.x - (x - 4) - 20) + 'px';
+      rp.style.top = (active.p.y - (y - 3) - 20) + 'px';
+    } else {
+      rp.style.opacity = 0;
+    }
+  }
+
+  /* ---------------- scene 4 ---------------- */
+  function renderS4(t) {
+    const wrap = $('s4');
+    if (t < 10.45 || t >= 15.0) { wrap.style.display = 'none'; return; }
+    wrap.style.display = 'block';
+    // the cut lands on a fully composed frame; the numbers do the moving
+    wrap.style.opacity = 1;
+    wrap.style.transform = 'none';
+    wrap.querySelector('h2').style.opacity = 1;
+    wrap.querySelector('h2').style.transform = 'none';
+    wrap.querySelector('.chip').style.opacity = 1;
+
+    const stats = [
+      { el: $('n0'), v: 46.1, fmt: v => v.toFixed(1) + '%' },
+      { el: $('n1'), v: 2.0,  fmt: v => v.toFixed(1) + 'M' },
+      { el: $('n2'), v: 99.2, fmt: v => v.toFixed(1) + '%' },
+    ];
+    stats.forEach((s, i) => {
+      const p = easeOut(seg(t, TL.stats[i], TL.stats[i] + TL.statDur[i]));
+      s.el.textContent = s.fmt(s.v * p);
+      const cell = $('cell' + i);
+      const cp = easeOut(seg(t, TL.stats[i], TL.stats[i] + 0.24));
+      cell.style.background = cp > 0 ? `rgba(0,0,0,${0.018 * cp})` : 'transparent';
+    });
+
+    const sp = easeOut(seg(t, 11.55, 11.85));
+    const strip = $('strip');
+    strip.style.opacity = sp;
+    strip.style.transform = `translateY(${14 * (1 - sp)}px)`;
+    strip.querySelectorAll('.m').forEach((el, i) => {
+      const p = easeOut(seg(t, 11.9 + i * 0.13, 12.24 + i * 0.13));
+      el.style.opacity = p;
+      el.style.transform = `translateY(${10 * (1 - p)}px)`;
+    });
+    const rp2 = easeOut(seg(t, 12.9, 13.2));
+    const right = strip.querySelector('.right');
+    right.style.opacity = rp2;
+    right.style.transform = `translateY(${10 * (1 - rp2)}px)`;
+  }
+
+  /* ---------------- scene 5 ---------------- */
+  function renderS5(t) {
+    const wrap = $('s5');
+    if (t < 15.0) { wrap.style.display = 'none'; return; }
+    wrap.style.display = 'block';
+    const frame = $('oFrame');
+    frame.style.opacity = 0.9;
+    frame.style.transform = 'none';
+
+    // the cut lands on a composed end card: the mark is already there
+    const q = easeOut(seg(t, 15.0, 15.4));
+    const mark = $('oMark');
+    mark.style.opacity = 1;
+    mark.style.transform = `translateY(${12 * (1 - q)}px)`;
+    const tp = easeOut(seg(t, 15.26, 15.72));
+    const tag = $('oTag');
+    tag.style.opacity = tp;
+    tag.style.transform = `translateY(${22 * (1 - tp)}px)`;
+    const bp = easeOut(seg(t, 15.64, 16.04));
+    const btn = $('oBtn');
+    btn.style.opacity = bp;
+    btn.style.transform = `translateY(${18 * (1 - bp)}px)`;
+    const up = easeOut(seg(t, 15.86, 16.22));
+    const url = $('oUrl');
+    url.style.opacity = up;
+    url.style.transform = `translateY(${14 * (1 - up)}px)`;
+    const tr = easeOut(seg(t, 16.06, 16.4));
+    const trust = $('oTrust');
+    trust.style.opacity = tr * 0.85;
+  }
+
+  /* ---------------- master ---------------- */
+  function render(t) {
+    renderGraph(t);
+    renderType(t);
+    renderPanel(t);
+    renderCursor(t);
+    renderS4(t);
+    renderS5(t);
+    // grid drift
+    const g = $('grid');
+    g.style.transform = `translate(${-(t * 9) % 60}px, ${-(t * 4) % 60}px)`;
+    // veil keeps the net quiet behind the headline, then lifts as it docks
+    const soften = lerp(1, 0.72, easeInOut(seg(t, 2.50, 2.92)));
+    const lift = 1 - easeInOut(seg(t, 4.55, 5.18));
+    $('veil').style.opacity = (soften * lift).toFixed(3);
+  }
+
+  window.renderFrame = render;
+  window.__ready = document.fonts.ready.then(() => {
+    return Promise.all([...document.images].map(img => img.complete ? 1 :
+      new Promise(res => { img.onload = img.onerror = res; })));
+  });
+
+  render(0);
+})();
+</script>
+</body>
+</html>
