@@ -1,0 +1,48 @@
+{
+ "track": "/Users/harshdev/Downloads/EsDeeKid - Bandit.mp3",
+ "audio_path": "/Users/harshdev/Documents/unlearnai/brag-output-2026-11-26-013500-bandit-140/work/track.mp3",
+ "audio_start": 3.735,
+ "bpm": 140.0,
+ "beat_s": 0.42857,
+ "shot_beats": 8,
+ "fps": 60,
+ "frame_count": 1800,
+ "shots": [
+  {
+   "start": 0,
+   "end": 206
+  },
+  {
+   "start": 206,
+   "end": 411
+  },
+  {
+   "start": 411,
+   "end": 617
+  },
+  {
+   "start": 617,
+   "end": 823
+  },
+  {
+   "start": 823,
+   "end": 1029
+  },
+  {
+   "start": 1029,
+   "end": 1234
+  },
+  {
+   "start": 1234,
+   "end": 1440
+  },
+  {
+   "start": 1440,
+   "end": 1646
+  },
+  {
+   "start": 1646,
+   "end": 1800
+  }
+ ]
+}

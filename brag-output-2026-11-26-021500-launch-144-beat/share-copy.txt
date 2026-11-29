@@ -1,0 +1,14 @@
+Remap Studios — Unlearn Studio (30s launch cut, 60 fps, light theme)
+
+Your AI model knows too much. Unlearn Studio removes what it doesn't need,
+one capability at a time, and scores every edit against a fidelity gate:
+>=30pp forget, <=10pp retain loss, <=15pp collateral.
+
+We published the result that failed — that is why the architecture changed.
+
+CodeGen-350M · 304M parameters · 5 steps on CPU
+89 probes / 24 categories / 110 torch-free tests / 291 GGUF tensors / 4 formats
+
+Original score, written to the edit: 144 BPM, 19 cuts, a hit on every one.
+
+remapstudios.com
