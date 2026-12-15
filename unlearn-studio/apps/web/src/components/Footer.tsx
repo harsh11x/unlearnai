@@ -1,21 +1,21 @@
 export default function Footer() {
   return (
-    <footer className="border-t border-border bg-surface">
+    <footer className="site-footer">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10 sm:py-12">
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-8 sm:gap-10">
           {/* Brand */}
           <div className="sm:col-span-2 md:col-span-2">
             <div className="mb-6">
               <div className="flex items-center gap-4 sm:gap-5">
-                <img src="/logo.png" alt="Remap Studios" className="w-16 h-16 sm:w-20 sm:h-20 object-contain" />
+                <img src="/logo.png" alt="Remap Studios" className="h-16 w-16 object-contain invert mix-blend-screen sm:h-20 sm:w-20" />
                 <h3 className="font-display font-black text-4xl sm:text-5xl tracking-tighter text-text leading-none">
                   REMAP<br />STUDIOS
                 </h3>
               </div>
             </div>
             <p className="body-sm max-w-sm mb-4">
-              Make existing AI models smaller, faster, and more efficient.
-              Early access.
+              Make your pretrained model smaller.
+              Desktop app. Early access.
             </p>
             <div className="flex gap-4">
               <a href="/downloads" className="text-text-subtle hover:text-text transition-colors no-underline text-sm py-1">
@@ -31,11 +31,12 @@ export default function Footer() {
           <div>
             <h4 className="font-display font-semibold text-sm mb-3 text-text">Product</h4>
             <ul className="space-y-1 list-none">
-              <li><a href="/#how-it-works" className="body-sm no-underline hover:text-text transition-colors inline-block py-1">How it works</a></li>
-              <li><a href="/#sandbox" className="body-sm no-underline hover:text-text transition-colors inline-block py-1">Sandbox</a></li>
-              <li><a href="/#calculator" className="body-sm no-underline hover:text-text transition-colors inline-block py-1">Compute Calculator</a></li>
-              <li><a href="/pricing" className="body-sm no-underline hover:text-text transition-colors inline-block py-1">Pricing</a></li>
-              <li><a href="/#cta" className="body-sm no-underline hover:text-text transition-colors inline-block py-1">Early Access</a></li>
+              <li><a href="/#story" className="body-sm no-underline transition-colors inline-block py-1">How it works</a></li>
+              <li><a href="/#inside" className="body-sm no-underline transition-colors inline-block py-1">Inside a model</a></li>
+              <li><a href="/#system" className="body-sm no-underline transition-colors inline-block py-1">System map</a></li>
+              <li><a href="/#benchmarks" className="body-sm no-underline transition-colors inline-block py-1">Benchmarks</a></li>
+              <li><a href="/#pricing" className="body-sm no-underline transition-colors inline-block py-1">Pricing</a></li>
+              <li><a href="/downloads" className="body-sm no-underline transition-colors inline-block py-1">Download</a></li>
             </ul>
           </div>
 

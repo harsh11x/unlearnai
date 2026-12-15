@@ -23,11 +23,11 @@ const jetbrainsMono = JetBrains_Mono({
 
 const SITE_URL = "https://www.remapstudios.com";
 const DESCRIPTION =
-  "Remap Studios is a desktop app that analyzes pretrained AI models and optimizes them through pruning and compression, then lets you run them locally. Early access.";
+  "Remap Studios analyzes a pretrained model, removes redundant weights, and exports a smaller model you can run locally. Desktop app, early access.";
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
-  title: "Remap Studios — Make existing AI models smaller, faster, and more efficient",
+  title: "Remap Studios — Make your model smaller",
   description: DESCRIPTION,
   openGraph: {
     title: "Remap Studios",
